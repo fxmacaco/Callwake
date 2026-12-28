@@ -154,7 +154,7 @@ Shows which language servers were found and where, which program runs for each l
 
 ```text
 $ callwake doctor
-callwake doctor v0.7.2 (protocol v1)
+callwake doctor v0.8.0 (protocol v1)
 This binary:    /home/me/.cargo/bin/callwake
 On PATH:        this binary
 ...

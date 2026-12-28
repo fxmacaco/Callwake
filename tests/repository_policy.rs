@@ -198,6 +198,15 @@ fn releases_are_attested_and_verified_before_they_are_published() {
         position(condition);
     }
     assert!(!release.contains("continue-on-error"));
+    // GitHub offers no attestations for private repositories. Nothing else may skip them.
+    let condition = "        if: ${{ !github.event.repository.private }}\n";
+    for step in [
+        "- name: Attest build provenance\n",
+        "- name: Verify provenance of everything that is published\n",
+    ] {
+        position(&format!("{step}{condition}"));
+    }
+    assert_eq!(release.matches(" if: ").count(), 2);
 
     // Code of dependencies runs during the build, which therefore may not publish anything.
     let (before_jobs, _) = workflow.split_once("\njobs:\n").expect("jobs");

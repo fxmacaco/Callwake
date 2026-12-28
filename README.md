@@ -21,6 +21,8 @@ callwake doctor
 
 To update Callwake, reinstall from your updated checkout with the same Cargo command.
 
+The [releases](https://github.com/fxmacaco/callwake/releases) have binaries for Windows, macOS and Linux, on x86-64 and ARM.
+
 ## Measure performance
 
 | Question | Without Callwake | With Callwake | |
@@ -78,7 +80,7 @@ callwake outline src/router.ts
 | `callwake bench` | Compare your own checker with a warm daemon |
 | `callwake stats` | Time and token totals in the terminal |
 | `callwake ui` | The same totals in a local dashboard (`127.0.0.1:4747`) |
-| `callwake update` | Query the `fxmacaco/callwake` release channel with `--check`. Running the command without this flag replaces the local build once there is a release |
+| `callwake update` | Query the `fxmacaco/callwake` release channel with `--check`. Running the command without this flag replaces the local build once there is a public release |
 
 ### What a result covers
 

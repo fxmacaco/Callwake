@@ -6,7 +6,7 @@ Measurements of Callwake 0.7.0 on four repositories, taken with [`scripts/bench-
 
 In short: after an edit, Callwake answers faster than `pyright` and `tsc`, and slower than an incremental `cargo check`. Repeated questions about unchanged files take a few milliseconds over MCP.
 
-The Rust numbers for `check` no longer apply since the development version after 0.7.2, which runs `cargo check --all-targets` for the package of the file instead of asking `rust-analyzer`. On the same machine, with a constant appended to the file before every run and all three commands in turns:
+The Rust numbers for `check` no longer apply since 0.8.0, which runs `cargo check --all-targets` for the package of the file instead of asking `rust-analyzer`. On the same machine, with a constant appended to the file before every run and all three commands in turns:
 
 | Package, edited file | Runs | `cargo check` | `cargo check --all-targets` | `callwake check` |
 | --- | ---: | ---: | ---: | ---: |

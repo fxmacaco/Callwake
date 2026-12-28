@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-28
+
+The first release of Callwake.
+
 The project is now called Callwake. The command, the MCP server, `callwake.toml`, the directories for configuration and data, and the variables `CALLWAKE_*` have the new name.
 
 A repository can no longer choose which programs run, and neither the daemon nor language servers see the secrets of your shell. [docs/SECURITY.md](docs/SECURITY.md) now names a test for every claim. The daemon that all of your shells and agents share no longer mixes up their environments, notices every change and replaces language servers that hang. For Rust, `check` now runs Cargo itself.
@@ -37,7 +41,7 @@ Claude Code can now check every file right after it has edited it, and the MCP s
 - `CALLWAKE_MAX_MEMORY_MB` limits the memory of all language servers together. The default is three quarters of the physical memory. Unused servers are stopped first, and if that is not enough, the largest one in use.
 - `CALLWAKE_REQUEST_TIMEOUT_SECS` sets after how many seconds a call fails, 120 by default. Before, there was no limit for a call as a whole.
 - `callwake status --json` contains `max_memory_bytes` and `request_timeout_secs`.
-- Releases attest `SHA256SUMS.txt` as well as the archives, and the workflow verifies all attestations before it publishes a release.
+- Releases attest `SHA256SUMS.txt` as well as the archives, and the workflow verifies all attestations before it publishes a release. Releases made while the repository is private, such as this one, have no attestations, which GitHub only offers for public repositories.
 
 ### Changed
 
