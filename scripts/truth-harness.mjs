@@ -237,7 +237,9 @@ const PYTHON = {
         if (item.severity === "error") errors.push({ file: path.relative(fs.realpathSync.native(dir), item.file).replaceAll("\\", "/"), code: item.rule ?? "" });
       }
     }
-    return { rejected: done.code !== 0, errors };
+    // basedpyright exits with 0 here, but says so.
+    const unread = /could not be parsed/.test(done.stdout + done.stderr);
+    return { rejected: done.code !== 0 || unread, errors };
   },
 };
 

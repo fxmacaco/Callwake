@@ -325,32 +325,17 @@ impl LspClient {
             }
 
             let analyzing = progress.is_analyzing();
-            if progress.signal() == ReadinessSignal::SourceScan && !analyzing {
-                let early_push = {
-                    let store = self.lock_diagnostics()?;
-                    let fresh =
-                        store.has_fresh_push(target.uri, target.push_baseline, target.version);
-                    (fresh && !store.is_push_final(target.uri))
-                        .then(|| store.push_revision(target.uri))
-                };
-                if let Some(push_revision) = early_push {
-                    // The server says whether it is done right after the push.
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if !self.wait_for_barrier(remaining).await? {
-                        return Ok(still_loading());
-                    }
-                    if !self.progress().is_analyzing() {
-                        self.lock_diagnostics()?
-                            .mark_push_final(target.uri, push_revision);
-                    }
-                    continue;
-                }
-            }
-
-            let observation = {
+            // Both from the same look at the store. A push that arrived between two looks would
+            // count as fresh without having been noticed as an early one.
+            let (observation, early_push) = {
                 let store = self.lock_diagnostics()?;
                 let fresh_push =
                     store.has_fresh_push(target.uri, target.push_baseline, target.version);
+                let is_early = progress.signal() == ReadinessSignal::SourceScan
+                    && !analyzing
+                    && fresh_push
+                    && !store.is_push_final(target.uri);
+                let early_push = is_early.then(|| store.push_revision(target.uri));
                 let published = store.has_push(target.uri);
                 let will_push = match progress.signal() {
                     // Pyright reports on every version of an open document.
@@ -359,7 +344,7 @@ impl LspClient {
                     ReadinessSignal::ProjectLoad => !published || self.supports_pull_diagnostics(),
                     ReadinessSignal::ServerStatus | ReadinessSignal::ProgressOnly => false,
                 };
-                Observation {
+                let observation = Observation {
                     pull,
                     fresh_push,
                     awaiting_push: (analyzing || (will_push && !fresh_push))
@@ -375,8 +360,21 @@ impl LspClient {
                     sent_at: target.sent_at,
                     initialized_at: self.initialized_at(),
                     workspace_wide: target.workspace_wide,
-                }
+                };
+                (observation, early_push)
             };
+            if let Some(push_revision) = early_push {
+                // The server says whether it is done right after the push.
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !self.wait_for_barrier(remaining).await? {
+                    return Ok(still_loading());
+                }
+                if !self.progress().is_analyzing() {
+                    self.lock_diagnostics()?
+                        .mark_push_final(target.uri, push_revision);
+                }
+                continue;
+            }
 
             let remaining = observation
                 .deadline(started, wait)
