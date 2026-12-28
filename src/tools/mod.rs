@@ -1,10 +1,14 @@
+pub mod affected;
 pub mod check;
 pub mod claude_hook;
 pub mod context;
+pub mod dependents;
+pub mod guard;
 pub mod hook;
 pub mod impact;
 pub mod outline;
 pub mod path_filter;
+pub mod rename;
 pub mod sources;
 pub mod tsconfig;
 

@@ -1,12 +1,12 @@
 # Callwake
 
-> One Rust binary that keeps language servers running between calls: a persistent LSP daemon, an MCP server with four tools, and a CLI. It gives AI coding agents and editors diagnostics, references, types and outlines for TypeScript, JavaScript, Python, Rust and Go, using the language servers already installed on the machine. Version 0.7.2, MIT license.
+> One Rust binary that keeps language servers running between calls: a persistent LSP daemon, an MCP server with six tools, and a CLI. It gives AI coding agents and editors diagnostics, references, safe renames, affected tests, types and outlines for TypeScript, JavaScript, Python, Rust, Go, Java, C and C++, using language servers installed on the machine. Version 1.0.0, MIT license.
 
 ## Install
 
 - From a checkout of https://github.com/fxmacaco/callwake: `cargo install --path . --locked` (Rust 1.91 or newer)
 
-Run `callwake doctor` afterwards. It lists the language servers it found and the state of the daemon. No configuration file is needed.
+Run `callwake setup` in the directory with your projects afterwards. It lists the language servers they need, asks, and installs what is missing. It also sets up detected MCP clients. `callwake doctor` shows what was found and the state of the daemon. No configuration file is needed.
 
 ## MCP configuration (stdio)
 
@@ -21,28 +21,33 @@ Run `callwake doctor` afterwards. It lists the language servers it found and the
 }
 ```
 
-The schema of all four tools is 1,530 characters, about 383 tokens.
+The schema of all six tools is 2,540 characters, about 635 tokens.
 
 ## MCP tools
 
-- `check`: diagnostics, errors first, up to 20, and a line with the status and the scope of the result. Only `complete` without errors means clean. Arguments: `path` (optional file or directory, default is the working directory).
+- `check`: diagnostics, errors first, up to 20, and a line with the status and the scope of the result. Only `complete` without errors means clean. Arguments: `path` (optional file or directory, default is the working directory) and `dependents` (also check the files that import it).
 - `impact`: references to a symbol, counted per file, production code first, then call sites (30 by default). Arguments: `file`, `symbol`, and optionally `line_hint`, `summary_only`, `path_filter`, `exclude`, `limit`, `offset`.
+- `rename`: rename a symbol in the whole project. Undone if the changed files or those that depend on them have new errors. Arguments: `file`, `symbol`, `new_name`, and optionally `line_hint`, `dry_run`.
+- `tests`: the tests that depend on changed files, and the command that runs only them. With `run`, it runs them and returns the failures, but only in projects that the user trusts. Arguments: `files`, and optionally `run`.
 - `context`: type signature, documentation and definition of a symbol. Arguments: `file`, `symbol`, and optionally `line_hint`.
 - `outline`: symbols in a file with line ranges. Arguments: `file`.
 
 ## CLI
 
-- `callwake check [path]`
+- `callwake setup [directory] [--dry-run] [--yes] [--trust]`: install the language servers that the projects need and set up MCP clients
+- `callwake check [path] [--dependents]`
 - `callwake impact <file> <symbol> [--summary-only] [--path-filter <pattern>] [--exclude <pattern>] [--limit <n>] [--offset <n>] [--line <n>]`
+- `callwake rename <file> <symbol> <new-name> [--dry-run] [--line <n>]`
+- `callwake tests <files...> [--run]`
 - `callwake context <file> <symbol> [--line <n>]`
 - `callwake outline <file>`
 - `callwake doctor`, `callwake status`, `callwake stop`
 - `callwake install [--dry-run]`: set up detected MCP clients, or only preview the changes. `callwake install --print-config json|toml` prints a configuration snippet for any other client
 - `callwake hook --file <path>`: post-edit check, always states its status and lists the errors of the file
-- `callwake hook --claude`: the same as a `PostToolUse` hook of Claude Code. `callwake install --client claude --with-hook` sets it up
+- `callwake hook --claude`: the same as a hook of Claude Code, which also keeps it from finishing while files that it changed, or that depend on them, have errors. `callwake install --client claude --with-hook` sets it up
 - `callwake bench`, `callwake stats`, `callwake ui` (127.0.0.1:4747), `callwake update [--check]`
 
-`check`, `impact`, `context`, `outline`, `doctor`, `status`, `stop`, `bench` and `stats` accept `--json`.
+`check`, `impact`, `rename`, `tests`, `context`, `outline`, `doctor`, `status`, `stop`, `bench` and `stats` accept `--json`.
 
 Exit codes: 0 success, 1 error or a check that is `unavailable`, 2 invalid arguments, 3 incomplete result: a `partial` or `stale` check, or a language server that is still indexing. `check` exits with 0 even if it reports errors, so read its output.
 
@@ -52,6 +57,8 @@ Exit codes: 0 success, 1 error or a check that is `unavailable`, 2 invalid argum
 - Python: `basedpyright`, `pyright`
 - Rust: `rust-analyzer`, and `cargo` for `check`
 - Go: `gopls`
+- Java: `jdtls`, only in projects that the user trusts, because it runs their Gradle or Maven build
+- C, C++: `clangd`
 
 ## Benchmarks
 

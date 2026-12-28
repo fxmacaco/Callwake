@@ -86,7 +86,7 @@ An old binary somewhere on `PATH` can therefore never replace a newer daemon.
 | Channel | Unix domain socket `callwake.sock` in `$XDG_RUNTIME_DIR/callwake` or `~/.cache/callwake` | Named pipe `\\.\pipe\callwake-<user-hash>` |
 | Access | Socket `0600`, directory `0700` | Access list with only the user's SID, remote clients rejected |
 
-A frame is a 4-byte big-endian length followed by JSON, at most 64 MiB. The methods are `lsp/check`, `lsp/impact`, `lsp/context`, `lsp/outline`, `daemon/status`, `daemon/shutdown`, `daemon/ping` and `daemon/cancel`.
+A frame is a 4-byte big-endian length followed by JSON, at most 64 MiB. The methods are `lsp/check`, `lsp/impact`, `lsp/rename`, `lsp/context`, `lsp/outline`, `daemon/status`, `daemon/shutdown`, `daemon/ping` and `daemon/cancel`.
 
 A client uses one connection for all of its requests, including concurrent ones. The CLI opens it for a command, and the MCP server keeps it until the daemon is replaced. The daemon works on up to 32 requests of a connection at a time and holds up to 1,024. Responses are sent as they finish and matched by `id`.
 
@@ -126,6 +126,7 @@ Built-in servers are looked for in these places:
 1. The project's own tools: `.venv`, `venv` and `.conda` for Python, `node_modules/.bin` for TypeScript, JavaScript and Python, up to the root of the git repository. Only directories that the user lists in `trusted_workspaces` count (`src/daemon/trust.rs`).
 2. The `PATH` of the client that sent the request.
 3. The `PATH` the daemon was started with.
+4. The directory that `callwake setup` installs to (`src/setup.rs`).
 
 | Language | Built-in servers, in order of preference |
 | --- | --- |
@@ -133,6 +134,8 @@ Built-in servers are looked for in these places:
 | Python | `basedpyright`, `pyright` |
 | Rust | `rust-analyzer` |
 | Go | `gopls` |
+| Java | `jdtls` |
+| C, C++ | `clangd` |
 
 `tsc` is a server itself since TypeScript 7, and an older one is passed over. It comes first if the project uses version 7 or later, and last if it uses an older one, so that the results are those of its own compiler. If they are not, because no such server is installed or the project is not trusted, `check` is `partial`.
 
@@ -144,7 +147,7 @@ The daemon and the servers do not inherit the environment. `src/environment.rs` 
 
 Most servers answer while they are still loading, from whatever they know by then, and the answer looks complete. Every result of `check` therefore has a status, defined in `src/lsp/verdict.rs`: `complete`, `partial`, `stale` or `unavailable`. An unknown status counts as `partial`, and only `complete` may be shown as clean. Three modules decide which one it is.
 
-**`src/lsp/readiness.rs`** tracks whether the project has been loaded. Each server announces it differently: `rust-analyzer` with its `quiescent` status, Pyright and BasedPyright with a log message about the source files found, `vtsls` and `typescript-language-server` with the end of a progress report. TypeScript 7 loads what it needs before it answers, so that nothing has to be waited for. Requests wait for that signal, by default up to 30 seconds for Rust, 20 for Go and 15 for the others (`CALLWAKE_INDEXING_TIMEOUT_SECS`). After that, the partial answer is returned and marked as `indexing`.
+**`src/lsp/readiness.rs`** tracks whether the project has been loaded. Each server announces it differently: `rust-analyzer` with its `quiescent` status, Pyright and BasedPyright with a log message about the source files found, `vtsls` and `typescript-language-server` with the end of a progress report. `jdtls` sends a status once it has imported the build. TypeScript 7 loads what it needs before it answers, so that nothing has to be waited for, and `clangd` takes each file on its own. Requests wait for that signal, by default up to 30 seconds for Rust, 20 for Go, C and C++, 45 for Java and 15 for the others (`CALLWAKE_INDEXING_TIMEOUT_SECS`). After that, the partial answer is returned and marked as `indexing`.
 
 **`src/lsp/settle.rs`** decides how long `check` waits for diagnostics. Servers push them, return them on request, or both, and `src/lsp/diagnostics.rs` merges the two. What was pushed before the latest edit is not taken for its result. A warm server gets up to two seconds to report on an edited file. TypeScript servers that only push can never be `complete`, because they report in parts without saying which one is the last. A broken `tsconfig.json` or Pyright configuration, which the servers replace by defaults, makes the result `partial`.
 
@@ -158,6 +161,8 @@ Most servers answer while they are still loading, from whatever they know by the
 A request only uses a run that began after it. Concurrent requests for the same package and toolchain wait for each other instead of making Cargo queue up their runs, and share the next one. A run that takes longer than a request may wait goes on, because the crates it has compiled make the next one faster. It ends after ten minutes, or with the daemon.
 
 Pyright and BasedPyright need more care. They analyze in slices, and after each one they publish diagnostics for every changed file. For files whose turn has not come yet, these are the old diagnostics under the new version. Only then do they announce by progress that they are not done. After such a report, `check` sends a request that no server knows. The error in return proves that an announcement would have arrived by now. If there is one, `check` waits for the end of the analysis.
+
+`jdtls` does not say which version of a file a report is about, and looks at other files as they were at the last build. `src/lsp/java.rs` therefore lets it build first, and then report on the file. Files outside of the source folders of the build see none of its classes, so that only their syntax errors are kept and the result is `partial`. `clangd` first reports on an edited file with the old headers and then again. `src/lsp/clangd.rs` waits until it is idle and has answered one more request about the file, which it works on in order. A header that is not found makes the result `partial`.
 
 Files are always read from disk. `src/daemon/sync.rs` compares the content of the requested file and of all other open documents with what the server has, because an edit can keep the size and the modification time. A file watcher reports changes of files that are not open. If the operating system drops some of them, or a directory disappears without its files being named, the server is replaced, because nobody knows what it missed. On Windows, `DirectoryWatcher` in `src/ipc/windows.rs` does this, because version 7 of the `notify` crate ignores dropped changes there. `tsserver` does not listen to these reports and has its own watchers, which on macOS ignore a change that keeps the modification time, so it is asked to read changed files again. For configuration files, it only has those watchers. It may cache an unfinished version of a file that `tsconfig.json` extends for as long as it runs, so an edited `tsconfig.json` or `jsconfig.json` restarts it. After an edit of another JSON file, `check` waits until half a second has passed, because `tsserver` gives no sign of having noticed. LSP can only transfer text, so a file that is not UTF-8 or contains a NUL byte is an error, and `check` on a directory skips it and is `partial`. If files change during a check, it starts over, up to three times and not beyond the limit for loading a project. After that, the result is `stale`. At most 128 documents stay open per server.
 
@@ -175,16 +180,30 @@ LSP requests take a position, but callers know names. `resolve_symbol` in `src/l
 
 `impact` then requests all references to this position. The result is a flat list and **not a call graph**: it contains direct references, and callers of callers take another call. `src/tools/impact.rs` puts production code before documentation, tests, examples and third-party code (`src/tools/path_filter.rs`), counts references per file and prints up to 30 of them. `src/tools/tsconfig.rs` adds a note if TypeScript projects next to the current one may hold further references.
 
+## Dependents, rename and tests
+
+No language server can be asked which files import another one, and a check of the whole project after each edit takes too long. `src/tools/dependents.rs` reads the source files instead and follows their imports, `use` and `mod`, package clauses and `#include`. Where a language allows more than one reading, it takes all of them: a file too many costs time, and one too few would hide an error. This list is only used to decide what to check or test. What is wrong always comes from a language server or compiler.
+
+`src/tools/rename.rs` asks the language server for the edits of a rename and does not trust them:
+
+1. Each edit may only replace the old name by the new one, in files of the project that still have the content that the server saw. Files may only be renamed along with a class that they are named after.
+2. The errors in these files and all that depend on them are recorded before and after the change.
+3. If there are new ones, or the command is interrupted, all files get their old content back, except for those that somebody else has changed in the meantime.
+
+`src/tools/affected.rs` picks the test files among the dependents, and the runner from the configuration of the package. It starts the runner itself, not a script of the project, and only in trusted ones.
+
+`src/tools/guard.rs` answers the events of a coding agent. It remembers which files were edited since the last message of the user, checks them and their dependents when the agent wants to finish, and holds it back up to five times while there are errors. What went wrong in the check itself never holds it back.
+
 ## MCP server
 
-`src/mcp/stdio.rs` handles newline-delimited JSON-RPC 2.0 without an MCP library. It offers four tools and no resources or prompts.
+`src/mcp/stdio.rs` handles newline-delimited JSON-RPC 2.0 without an MCP library. It offers six tools and no resources or prompts.
 
 - `initialize` is answered without contacting the daemon, so clients start quickly.
 - Tool calls run concurrently, up to 16 at a time, and are answered as they finish. Everything else, such as `ping`, is answered at once. Only the loop writes to standard output, one complete line at a time.
 - `notifications/cancelled` stops a tool call. When the client closes the input, calls in progress get up to two minutes to finish.
 - A line that is not valid UTF-8 or JSON is answered with error `-32700`, and arguments of the wrong type with `-32602`. Neither ends the server.
 - Tool results are the same text as on the command line, not JSON, to save tokens.
-- The `tools/list` result has 1,530 characters, which is about 383 tokens at four characters per token. Tests enforce a limit of 1,600 characters.
+- The `tools/list` result has 2,540 characters, which is about 635 tokens at four characters per token. Tests enforce a limit of 2,600 characters.
 - Nothing is written to standard error, because some clients never read it and the pipe would fill up.
 
 ## Local dashboard
@@ -200,4 +219,4 @@ The numbers come from a ledger in the user's data directory. `src/stats/storage.
 - Memory is measured every five seconds. A server that grows faster than that can exceed the limits for a moment.
 - A client whose toolchain or variables differ from those of others needs a language server of its own for the same project.
 - The daemon serves a single user. There is no remote mode.
-- All tools are read-only.
+- `rename` is the only tool that changes code.

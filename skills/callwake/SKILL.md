@@ -1,25 +1,29 @@
 ---
 name: callwake
-description: Get diagnostics, references, type signatures and file outlines from a warm language server with the Callwake CLI or MCP server. Use after editing TypeScript, JavaScript, Python, Rust or Go code to check for errors, before renaming or changing the signature of a symbol to see what it affects, and before reading a large source file.
+description: Get diagnostics, references, type signatures and file outlines from a warm language server, rename symbols safely and run only the affected tests with the Callwake CLI or MCP server. Use after editing TypeScript, JavaScript, Python, Rust, Go, Java, C or C++ code to check for errors, to rename a symbol, before changing the signature of one to see what it affects, and before reading a large source file.
 license: MIT
-compatibility: Requires the callwake binary and an installed language server for the project's language (vtsls, tsc of TypeScript 7, typescript-language-server, basedpyright, pyright, rust-analyzer or gopls).
+compatibility: Requires the callwake binary and an installed language server for the project's language (vtsls, tsc of TypeScript 7, typescript-language-server, basedpyright, pyright, rust-analyzer, gopls, jdtls or clangd).
 metadata:
   repository: https://github.com/fxmacaco/callwake
 ---
 
 # Callwake
 
-Callwake keeps language servers running in a background daemon, so only the first call has to load the project. All tools are read-only. They never change code.
+Callwake keeps language servers running in a background daemon, so only the first call has to load the project. Only `rename` changes code.
 
 ## When to use what
 
 | Situation | Command | MCP tool |
 | --- | --- | --- |
 | You edited a file | `callwake check <file>` | `check` |
-| You are about to rename, remove or change a symbol | `callwake impact <file> <symbol> --summary-only` | `impact` with `summary_only: true` |
+| You changed what other files use | `callwake check <file> --dependents` | `check` with `dependents: true` |
+| You want to rename a symbol | `callwake rename <file> <symbol> <new-name>` | `rename` |
+| You want to know whether a change breaks tests | `callwake tests <files> --run` | `tests` with `run: true` |
+| You are about to remove or change a symbol | `callwake impact <file> <symbol> --summary-only` | `impact` with `summary_only: true` |
 | You need the type or definition of a name | `callwake context <file> <symbol>` | `context` |
 | You are about to read a large file | `callwake outline <file>` | `outline` |
 | Results are missing or a call fails | `callwake doctor` | none, use the CLI |
+| A language server is missing | Ask the user to run `callwake setup` | none |
 
 There is no `symbols` command. `outline` lists the symbols of a file.
 
@@ -28,7 +32,7 @@ Keep using text search for strings, comments, configuration files and other lang
 ## Rules that prevent wrong conclusions
 
 1. **Read the output of `check`, not only its exit code.** The command exits with 0 when it completed, even if it found errors.
-2. **Only `status: complete` without errors means clean**, and only for the scope it names. `scope: file a.ts only` says nothing about the files that use `a.ts`.
+2. **Only `status: complete` without errors means clean**, and only for the scope it names. `scope: file a.ts only` says nothing about the files that use `a.ts`. `--dependents` checks those too.
 
    | Status | What to do |
    | --- | --- |
@@ -55,7 +59,7 @@ Keep using text search for strings, comments, configuration files and other lang
 
 ## check
 
-`callwake check [PATH] [--json]`
+`callwake check [PATH] [--dependents] [--json]`
 
 Reports up to 20 diagnostics, errors first. `PATH` is a file or a directory and defaults to the working directory.
 
@@ -84,6 +88,34 @@ $ callwake hook --file src/lib.rs
 `--file` never stays silent. Without a line that starts with `[callwake] complete: no errors`, the file is not known to be clean. The exit codes are those of `check`. After 40 seconds without an answer, it says that there is no verdict and exits with 3. `--max-wait <SECONDS>` changes the time.
 
 In Claude Code, `callwake install --client claude --with-hook` sets up `callwake hook --claude`, which does this after every edit and adds the result to the conversation. If such a line follows an edit, there is no need to check the file again unless it says `partial`, `stale` or `unavailable`. Files in other languages get no line.
+
+The same setup keeps you from finishing while files that you changed, or that depend on them, have errors. The message starts with `[callwake] Not finished yet`. Fix the errors that it lists, or tell the user why you leave them.
+
+## rename
+
+`callwake rename <FILE> <SYMBOL> <NEW_NAME> [--line <LINE>] [--dry-run] [--json]`
+
+Renames a symbol wherever it is used, checks these files and all that depend on them, and restores everything if there are errors that were not there before. Prefer it over editing the places yourself.
+
+```text
+$ callwake rename src/price.ts price cost
+Renamed price -> cost: 3 places in 2 files.
+  src/cart.ts (2)
+  src/price.ts (1)
+Still in comments or strings: src/cart.ts:1, src/price.ts:1
+[status: complete | no new errors in 3 files: the changed ones and all that depend on them]
+```
+
+- `[status: undone]` means that nothing changed, and the lines above it say which errors there would have been. Exit code 1.
+- `partial` means that the symbol was renamed, but that not everything could be checked. Exit code 3.
+- Comments, strings and other kinds of files keep the old name. Look at the listed places yourself.
+- A Java class takes its file along.
+
+## tests
+
+`callwake tests <FILES>... [--run] [--json]`
+
+Names the test files that depend on the given source files, and the command that runs only those. With `--run`, it runs them and prints the failures. That needs a project in `trusted_workspaces`, which is the decision of the user. Exit code 1 means that a test failed, and 3 that some were not run. For Java, C and C++, it only names the files.
 
 ## impact
 
@@ -154,7 +186,7 @@ Shows which language servers were found and where, which program runs for each l
 
 ```text
 $ callwake doctor
-callwake doctor v0.9.0 (protocol v1)
+callwake doctor v1.0.0 (protocol v1)
 This binary:    /home/me/.cargo/bin/callwake
 On PATH:        this binary
 ...
@@ -172,7 +204,8 @@ Runs for files in /home/me/shop:
 - `On PATH:` and `Daemon status:` name another `callwake` binary if that is what clients or the daemon use. `callwake stop` ends an outdated daemon.
 - `Runs for files in <directory>:` also shows mistakes in the `callwake.toml` of the project.
 - `Daemon status:  stopped` is normal. The next call starts the daemon.
-- `[MISSING]` only matters for the languages of the project, and one server per language is enough. Ask before you install one.
+- `[MISSING]` only matters for the languages of the project, and one server per language is enough. Ask before you install one, for example with `callwake setup --no-clients --yes`.
+- Java needs the project in `trusted_workspaces`, because `jdtls` runs its Gradle or Maven build.
 - `not run: <path>` names a server that comes with the project. It, the project's own TypeScript version and its Python environment are only used if the user lists the project in `trusted_workspaces` of the global configuration. A `partial` check can have the same cause. This is the decision of the user: ask, and do not edit that file yourself.
 - `callwake status` shows the running daemon, its language servers and their memory use, and `callwake stop` stops it. The next call starts a fresh one.
 
@@ -195,8 +228,10 @@ Runs for files in /home/me/shop:
 
 | Tool | Required | Optional |
 | --- | --- | --- |
-| `check` | | `path` |
+| `check` | | `path`, `dependents` |
 | `impact` | `file`, `symbol` | `line_hint`, `summary_only`, `path_filter`, `exclude`, `limit`, `offset` |
+| `rename` | `file`, `symbol`, `new_name` | `line_hint`, `dry_run` |
+| `tests` | `files` | `run` |
 | `context` | `file`, `symbol` | `line_hint` |
 | `outline` | `file` | |
 

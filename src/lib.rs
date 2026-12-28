@@ -10,6 +10,7 @@ pub mod install;
 pub mod ipc;
 pub mod lsp;
 pub mod mcp;
+pub mod setup;
 pub mod stats;
 pub mod tools;
 pub mod ui;

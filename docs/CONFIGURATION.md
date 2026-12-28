@@ -2,6 +2,34 @@
 
 Callwake works without a configuration file. Run `callwake doctor` to see which language servers it found and which paths it uses.
 
+## Setup
+
+```bash
+callwake setup ~/code --dry-run   # only show what is missing
+callwake setup ~/code             # show it, ask, and do it
+```
+
+`callwake setup` looks for source files in the given or the current directory, which may contain many projects. For each language, it shows the language server that Callwake uses, or how it would get one. Nothing happens before you agree to the list.
+
+| Language server | Installed with |
+| --- | --- |
+| `tsc` or `vtsls`, `pyright` | `npm install -g` |
+| `rust-analyzer` | `rustup component add` |
+| `gopls` | `go install` |
+| `clangd` 23.1.0 | Download of the official build from GitHub, for Windows, macOS and Linux on x86-64 |
+| `jdtls` 1.64.0 | Download from the Eclipse Foundation. It needs Java 21 or later, but your projects may use an older one. |
+
+Downloads are checked against SHA-256 digests that are part of Callwake, and end up in `~/.callwake/tools`. `CALLWAKE_TOOLS_DIR` names another directory. To remove them, stop the daemon with `callwake stop` and delete the directory. A server on your `PATH` always comes first. On Linux, `unzip` is needed for `clangd`.
+
+It also sets up the clients it finds, like `callwake install --with-rules` and, for Claude Code, `--with-hook`.
+
+| Option | Meaning |
+| --- | --- |
+| `--dry-run` | Only show the list |
+| `--yes` | Do not ask, except for whether to trust the directory |
+| `--trust` | Add the directory to [`trusted_workspaces`](#trusted-workspaces), which Java projects need |
+| `--no-clients` | Leave the configuration of clients alone |
+
 ## MCP clients
 
 Callwake works with **any MCP-compatible coding agent or editor** over standard `stdio` MCP — including Grok Build, Claude Code, Codex, or any custom MCP client.
@@ -87,7 +115,7 @@ Claude Code only passes the output of a `PostToolUse` hook on to the model if it
 callwake install --client claude --with-hook
 ```
 
-This adds the server entry and the following to `~/.claude/settings.json`. `--dry-run` shows the change first, and `--uninstall` takes it back.
+This adds the server entry and the following to `~/.claude/settings.json`. `--dry-run` shows the change first, and `--uninstall` takes it back. Run it again after an update from a version before 1.0.0 to add the two new events.
 
 ```json
 {
@@ -104,14 +132,41 @@ This adds the server entry and the following to `~/.claude/settings.json`. `--dr
           }
         ]
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          { "type": "command", "command": "callwake", "args": ["hook", "--claude"], "timeout": 10 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "callwake",
+            "args": ["hook", "--claude", "--max-wait", "90"],
+            "timeout": 120
+          }
+        ]
+      }
     ]
   }
 }
 ```
 
+`PostToolUse` reports on each edited file. `UserPromptSubmit` only notes that new work begins. `Stop` is the guard at the end:
+
+- It checks all files that were changed since your last message, by edits or by commands, and all files that depend on them.
+- If there are errors, Claude Code cannot finish yet and gets the list. The same goes for errors that were there before, so that it says so instead of leaving them without a word: if it finishes again without changing anything, you are told how many are left, and they are not brought up again in this session.
+- After five attempts it may finish, and a message tells you how many errors are left.
+- Only errors count. If something could not be checked, for example because a server is missing, it finishes, and you are told once why.
+- To know what was edited, Callwake keeps the paths of these files next to the statistics, for seven days after the last use of a session.
+
 - With `args`, Claude Code starts the program itself instead of a shell. If it does not find `callwake`, use the absolute path as `command`.
-- Files in other languages are skipped without a word. Everything else gets an answer, also if nothing could be checked.
-- It exits with 0 whatever the status is, because Claude Code ignores the answer otherwise. With 1, the event was not one of `PostToolUse`.
+- Files in other languages are skipped without a word. Everything else gets an answer, also if nothing could be checked. If that has the same reason for all files of a language, such as a missing server, it is only said once in a session.
+- It exits with 0 whatever the status is, because Claude Code ignores the answer otherwise. With 1, the event was none of these three.
 - The file has to be in the workspace of the current directory or of the directory that the session was started in (`CLAUDE_PROJECT_DIR`). Otherwise, the answer is that it is outside of the project.
 - Reports above 8,000 characters are cut and say so.
 - `timeout` has to be longer than `--max-wait`.
@@ -125,14 +180,21 @@ This adds the server entry and the following to `~/.claude/settings.json`. `--dr
 | Python | `basedpyright`, `pyright` | `pyproject.toml`, `pyrightconfig.json` |
 | Rust | `rust-analyzer`, and `cargo` for `check` | `Cargo.toml` |
 | Go | `gopls` | `go.mod` |
+| Java | `jdtls` | `settings.gradle`, `build.gradle` (also with `.kts`), `pom.xml`, `.classpath` |
+| C, C++ | `clangd` | `compile_commands.json`, `compile_flags.txt`, `.clangd`, or else `CMakeLists.txt`, `Makefile`, `meson.build` |
 
 `tsc` is a language server since TypeScript 7, and older versions of it are passed over. The version in the `node_modules` of the project decides about the order: `tsc` comes first if it is 7 or later, and last if it is older. `vtsls` brings a TypeScript of its own. `typescript-language-server` needs an installed one before version 7: `npm install -g typescript-language-server typescript@6`.
+
+**Java.** `jdtls` runs the Gradle or Maven build of a project to find its source folders and libraries, so Callwake only starts it in a [trusted workspace](#trusted-workspaces). The first time can take minutes, because libraries are downloaded. Until then, checks are `partial`. What it knows about a project is kept next to the logs, and deleted 30 days after the last use. Like in Eclipse and VS Code, it compiles to `target` (Maven) or `bin` (Gradle) in the project, so `bin/` belongs in `.gitignore`. Files outside of the source folders of the build are `partial`, and only their syntax is checked.
+
+**C and C++.** `clangd` takes the options of the compiler from `compile_commands.json`, which CMake writes with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, or from `compile_flags.txt`. Without them, it guesses. A result is `partial` if a header is not found. In a trusted workspace, it asks the compilers on your `PATH` for their headers. `clangd` keeps an index in `.cache/clangd` next to `compile_commands.json`. Without that file, `impact` and `rename` look for the name in all C and C++ files of the project first.
 
 Callwake looks for a server in this order:
 
 1. In a [trusted workspace](#trusted-workspaces): `.venv`, `venv` or `.conda` (Python) and `node_modules/.bin` (Python, TypeScript, JavaScript) in the project, then in its parent directories up to the root of the git repository. Outside of git, only in the project itself.
 2. The `PATH` of the CLI command or MCP server that sends the request.
 3. The `PATH` the daemon was started with.
+4. The directory of [`callwake setup`](#setup).
 
 A server in a trusted project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `callwake doctor` shows which program runs for each language in the current directory and where it was found, and which servers of an untrusted project are left alone. It also names the `callwake` on your `PATH` and the binary of the running daemon if they are not the one you called.
 
@@ -143,8 +205,8 @@ Each workspace is identified by its nearest manifest and its language, so packag
 Location: `%APPDATA%\callwake\config.toml` on Windows, `$XDG_CONFIG_HOME/callwake/config.toml` or `~/.config/callwake/config.toml` elsewhere. `callwake doctor` prints it. If none of these variables holds an absolute path, there is no global configuration.
 
 ```toml
-# Preferred server per language: typescript, python, rust or go.
-# "typescript" also covers JavaScript.
+# Preferred server per language: typescript, python, rust, go, java or cpp.
+# "typescript" also covers JavaScript, and "cpp" covers C.
 [presets]
 python = "pyright"
 
@@ -169,6 +231,8 @@ Without that, Callwake uses the servers on your `PATH`. The result of `check` is
 - The project has another version of TypeScript than the server.
 
 If the only server is one of the project, the error names it.
+
+Two more things only happen in a trusted workspace: Java projects are loaded, and `callwake tests --run` runs tests. `callwake setup <directory> --trust` adds a directory to the list.
 
 ### Environment variables
 
@@ -216,6 +280,44 @@ Without `--line`, Callwake picks the outermost declaration with that name in the
 
 TypeScript servers load the nearest `tsconfig.json`. If it has an empty `files` list or project references, and there are other `tsconfig.*.json` files next to it, a note at the end names those files, because references in their projects may be missing.
 
+## Dependents
+
+`callwake check <path> --dependents` also checks all files that import what is checked, directly or through others. The MCP argument is `dependents`. Callwake finds them by reading the imports of the source files, without a language server. The status names how many there are:
+
+```text
+[status: complete | scope: 3 of 3 files, which are src/price.ts and all that depend on it]
+```
+
+## Rename
+
+```bash
+callwake rename src/price.ts price total --dry-run
+callwake rename src/price.ts price total
+```
+
+The language server finds the places, and Callwake makes sure that nothing but the name changes, and only in files of the project. Then it checks these files and all that depend on them. If there are errors that were not there before, every file gets its old content back:
+
+```text
+Not renamed: price -> total would have led to 3 new errors, so all files are as before.
+[error] src/cart.ts:1:10 (2440) Import declaration conflicts with local declaration of 'total'.
+[error] src/cart.ts:1:10 (2395) Individual declarations in merged declaration 'total' must be all exported or all local.
+[error] src/cart.ts:3:14 (2395) Individual declarations in merged declaration 'total' must be all exported or all local.
+[status: undone]
+```
+
+A Java class takes its file along. Places in comments and strings are listed, but not changed. `--line` picks one of several symbols with the same name. The command exits with 1 if nothing was renamed, and with 3 if it was but not everything could be checked.
+
+## Affected tests
+
+```bash
+callwake tests src/price.ts         # only name them
+callwake tests src/price.ts --run   # run them
+```
+
+Lists the test files that depend on the given files, and the command that runs only those: Vitest, Jest, Mocha, Bun or Node.js for TypeScript and JavaScript, `pytest`, `go test` for the affected packages, and `cargo test` for the affected crates. There is none for Java, C and C++ yet, so that you only get the files.
+
+With `--run`, Callwake runs them for up to 110 seconds and shows only the failures. Tests are programs of the project, so this needs a [trusted workspace](#trusted-workspaces). The exit code is 1 if a test failed and 3 if some could not be run.
+
 ## Daemon
 
 The daemon starts on the first call. You can also control it directly:
@@ -251,10 +353,11 @@ Other reasons for `partial`:
 - The project is trusted, but no installed language server can run its version of TypeScript.
 - The Rust compiler crashes or reports an error without a location, or a build script fails, even if there are other errors.
 - The language server only reports in parts, like TypeScript servers without `tsserver` requests.
+- A Java file is outside of the source folders of its project, or a header of a C or C++ file was not found.
 
 ### Loading a project
 
-A language server that was just started knows only part of the project, so the first requests wait until it has loaded everything they depend on: up to 30 seconds for Rust, 20 for Go and 15 for TypeScript, JavaScript and Python. Set `CALLWAKE_INDEXING_TIMEOUT_SECS` (1 to 600) in the environment of the process that starts the daemon to change the limit for all languages. Requests to a loaded server do not wait.
+A language server that was just started knows only part of the project, so the first requests wait until it has loaded everything they depend on: up to 30 seconds for Rust, 20 for Go, C and C++, 45 for Java and 15 for TypeScript, JavaScript and Python. Set `CALLWAKE_INDEXING_TIMEOUT_SECS` (1 to 600) in the environment of the process that starts the daemon to change the limit for all languages. Requests to a loaded server do not wait.
 
 If the limit passes, the result of `check` is `partial`. `impact`, `context` and `outline` return what the server knows so far, followed by:
 
@@ -326,6 +429,9 @@ The ledger keeps running totals and the last 50 calls. New calls are first appen
 | --- | --- | --- | --- |
 | Ledger | `%LOCALAPPDATA%\callwake\stats.json` | `~/Library/Application Support/callwake/stats.json` | `$XDG_DATA_HOME/callwake/stats.json` or `~/.local/share/callwake/stats.json` |
 | Logs | `%LOCALAPPDATA%\callwake\logs` | `$XDG_CACHE_HOME/callwake/logs` or `~/.cache/callwake/logs` | Same as macOS |
+| Edits of Claude Code sessions | `sessions` next to the ledger | Same | Same |
+| Data of `jdtls` | `%LOCALAPPDATA%\callwake\jdtls` | `$XDG_CACHE_HOME/callwake/jdtls` or `~/.cache/callwake/jdtls` | Same as macOS |
+| Installed language servers | `~\.callwake\tools` | `~/.callwake/tools` | Same as macOS |
 | Update check | `%LOCALAPPDATA%\callwake\update-check.json` | `$XDG_CACHE_HOME/callwake/update-check.json` or `~/.cache/callwake/update-check.json` | Same as macOS |
 
 `CALLWAKE_STATS_PATH` overrides the ledger location.

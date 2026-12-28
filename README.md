@@ -4,7 +4,7 @@
 
 *Trace a symbol from definition to use.*
 
-Which files call this function? Where is its return type defined? Callwake keeps language servers running between queries so your editor or coding agent can look up references, types and diagnostics as you work. A single Rust binary provides the CLI, daemon and MCP server for TypeScript, JavaScript, Python, Rust and Go.
+Which files call this function? Where is its return type defined? Callwake keeps language servers running between queries so your editor or coding agent can look up references, types and diagnostics as you work. It renames symbols and takes the change back if that breaks something, runs only the tests that an edit affects, and does not let Claude Code finish while its edits leave errors behind. A single Rust binary provides the CLI, daemon and MCP server for TypeScript, JavaScript, Python, Rust, Go, Java, C and C++.
 
 The dashboard shows daemon status while it discovers installed language servers in the background. The CLI command is `callwake`.
 
@@ -24,7 +24,13 @@ On macOS and Linux:
 curl -fsSL https://raw.githubusercontent.com/fxmacaco/callwake/main/install.sh | sh
 ```
 
-Both download the binary of the latest [release](https://github.com/fxmacaco/callwake/releases) for x86-64 or ARM and verify its checksum. Then run `callwake doctor` to see which language servers it finds, and `callwake update` for later versions.
+Both download the binary of the latest [release](https://github.com/fxmacaco/callwake/releases) for x86-64 or ARM and verify its checksum. Then let it set up the rest, in the directory with your projects:
+
+```bash
+callwake setup
+```
+
+This looks at the languages of the projects, lists what is missing, and asks before it installs language servers and adds Callwake to Claude Code, Codex or Antigravity. `--dry-run` only shows the list. Later, `callwake doctor` shows what runs, and `callwake update` installs new versions.
 
 To build Callwake yourself, run `cargo install --path . --locked` in a checkout, and again after updating it.
 
@@ -61,8 +67,22 @@ Callwake works with any MCP client that supports stdio, with protocol versions f
 | --- | --- |
 | `check` | Diagnostics for a file or directory, errors first, up to 20, and whether the result is complete |
 | `impact` | References to a symbol, counted per file with production code first, then up to 30 call sites (more with `limit` and `offset`) |
+| `rename` | Renames a symbol in the whole project, checks everything that depends on it, and undoes it if that leads to new errors |
+| `tests` | The tests that depend on changed files and the command that runs only them, or its failures with `run` |
 | `context` | Type signature, documentation and definition of a symbol |
 | `outline` | Symbols in a file with their line ranges |
+
+### No finish with errors
+
+With `callwake setup`, or `callwake install --client claude --with-hook`, Claude Code learns about the errors in a file right after each edit. When it wants to finish, Callwake checks all files that it changed *and those that depend on them*. If there are errors, it has to go on, and gets the list:
+
+```text
+[callwake] Not finished yet: 1 error in files that you changed or that depend on them.
+src/cart.ts
+  L12:9 Property 'total' does not exist on type 'Price'.
+```
+
+After five attempts it may finish, and you are told what is left. [How it works](docs/CONFIGURATION.md#claude-code).
 
 ## CLI
 
@@ -70,18 +90,22 @@ Each tool is also a command:
 
 ```bash
 callwake check src/router.ts
+callwake check src/router.ts --dependents
 callwake impact src/router.ts match --summary-only
+callwake rename src/router.ts match lookup
+callwake tests src/router.ts --run
 callwake context src/router.ts match
 callwake outline src/router.ts
 ```
 
 | Command | Purpose |
 | --- | --- |
+| `callwake setup` | Install the language servers that your projects need, and set up your clients |
 | `callwake doctor` | Show which programs run and where they were found, and daemon health |
 | `callwake status` | Show the running daemon, its language servers and their memory use |
 | `callwake stop` | Stop the daemon |
 | `callwake hook --file <path>` | Post-edit check, states its status and lists errors |
-| `callwake hook --claude` | The same as a hook of Claude Code, set up with `callwake install --client claude --with-hook` |
+| `callwake hook --claude` | The same as a hook of Claude Code, which also keeps it from finishing with errors |
 | `callwake bench` | Compare your own checker with a warm daemon |
 | `callwake stats` | Time and token totals in the terminal |
 | `callwake ui` | The same totals in a local dashboard (`127.0.0.1:4747`) |
@@ -113,17 +137,20 @@ There is no telemetry. Calls are recorded locally in JSON, and the dashboard bin
 | Python | `basedpyright`, `pyright` |
 | Rust | `rust-analyzer`, and `cargo` for `check` |
 | Go | `gopls` |
+| Java | `jdtls`, only in [trusted](docs/CONFIGURATION.md#trusted-workspaces) projects, because it runs their Gradle or Maven build |
+| C, C++ | `clangd` |
 
 If a project uses TypeScript 7, `tsc` is asked first, because the other two cannot run that version.
 
-Callwake uses the servers on your `PATH`. Those that come with a project (`.venv`, `node_modules/.bin`) only run once you have added it to [`trusted_workspaces`](docs/CONFIGURATION.md#trusted-workspaces), because a repository could ship anything under these names.
+Callwake uses the servers on your `PATH` and those that `callwake setup` has installed. Those that come with a project (`.venv`, `node_modules/.bin`) only run once you have added it to [`trusted_workspaces`](docs/CONFIGURATION.md#trusted-workspaces), because a repository could ship anything under these names.
 
 ## Trade-offs
 
 - **It needs an installed language server**, or Cargo for `check` on Rust. Callwake has no parser or type checker of its own.
 - **The first call is cold.** It loads the project: 3.52 s on FastAPI and 13.38 s on ripgrep with 0.7.0 on Windows 11 ([one run each](docs/BENCHMARKS.md#command-line-unchanged-files)). `rust-analyzer` took about 1.5 GB of memory for ripgrep, measured with 0.1.0. Up to six language servers stay warm (`CALLWAKE_MAX_SERVERS`), and idle ones exit after 15 minutes (`CALLWAKE_IDLE_TIMEOUT_SECS`).
-- **A file is not the project.** `check` on a file says nothing about the files that use it. Check a directory, or run the project's own checker and tests before you finish.
-- **It is read-only.** Callwake reports and does not rewrite code.
+- **A file is not the project.** `check` on a file says nothing about the files that use it. Use `--dependents`, check a directory, or run the project's own checker and tests before you finish.
+- **Dependents are found by their imports.** Code that is reached in another way, such as through reflection or a name in a configuration file, is not among them.
+- **It only changes code when told to.** `rename` is the only command that does, and it changes nothing but the name. All others are read-only.
 
 ## Documentation
 

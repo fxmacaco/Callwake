@@ -328,6 +328,8 @@ fn find_file_for_language(root: &Path, lang: Language) -> Option<PathBuf> {
         Language::JavaScript => &["src/index.js", "index.js"],
         Language::Python => &["src/main.py", "main.py", "app.py"],
         Language::Go => &["main.go", "cmd/main.go"],
+        Language::Java => &[],
+        Language::C | Language::Cpp => &["src/main.cpp", "src/main.c", "main.cpp", "main.c"],
     };
 
     for rel in candidates {
@@ -393,6 +395,8 @@ fn default_cold_checker_label(lang: Language) -> &'static str {
         Language::TypeScript | Language::JavaScript => "tsc --noEmit",
         Language::Python => "pyright",
         Language::Go => "go vet ./...",
+        // Building a project takes a command of its own.
+        Language::Java | Language::C | Language::Cpp => "the build",
     }
 }
 
@@ -406,6 +410,7 @@ fn detect_cold_checker(
         Language::TypeScript | Language::JavaScript => &[("tsc", &["--noEmit"])],
         Language::Python => &[("basedpyright", &[]), ("pyright", &[])],
         Language::Go => &[("go", &["vet", "./..."])],
+        Language::Java | Language::C | Language::Cpp => &[],
     };
     let search = SearchPath::from_env(None);
     candidates.iter().find_map(|(name, args)| {

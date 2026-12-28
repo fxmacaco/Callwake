@@ -121,6 +121,11 @@ const TOOLCHAIN_NAMES: &[&str] = &[
     "GOAMD64",
     "GOEXPERIMENT",
     "GO111MODULE",
+    // Java, without JAVA_TOOL_OPTIONS and others that can load code
+    "JAVA_HOME",
+    "GRADLE_USER_HOME",
+    "MAVEN_HOME",
+    "M2_HOME",
     // Node.js, without NODE_OPTIONS, which can load code
     "NODE_PATH",
     "NODE_EXTRA_CA_CERTS",
@@ -217,6 +222,7 @@ const SECRET_PARTS: &[&str] = &[
 /// Directories that programs load code from. Unlike in other variables, a relative path cannot be
 /// anything else, and depends on the current directory.
 const CODE_PATHS: &[&str] = &[
+    "JAVA_HOME",
     "VIRTUAL_ENV",
     "CONDA_PREFIX",
     "PYTHONHOME",

@@ -106,6 +106,8 @@ pub enum SyncAction {
         /// Where the content ends that `text` replaces.
         replaced_end: Position,
         text: String,
+        /// The content is the same. The new version makes the server look at other files again.
+        is_same: bool,
     },
     Unchanged {
         uri: String,
@@ -200,8 +202,10 @@ impl DocumentSyncState {
         let tracked = self.documents.get(&path);
         // These servers only report on a new version of a document for certain. Without one,
         // there is no telling their old report from one that takes other files into account.
-        let outdated = matches!(language, Language::Python | Language::Go)
-            && tracked.is_some_and(|doc| doc.seen_changes != self.changes);
+        let outdated = !matches!(
+            language,
+            Language::TypeScript | Language::JavaScript | Language::Rust
+        ) && tracked.is_some_and(|doc| doc.seen_changes != self.changes);
         let action = match tracked.map(|doc| doc.snapshot) {
             Some(prev) if prev.content == content && !outdated => SyncAction::Unchanged {
                 uri,
@@ -212,6 +216,7 @@ impl DocumentSyncState {
                 version: prev.version.saturating_add(1),
                 replaced_end: prev.end,
                 text,
+                is_same: prev.content == content,
             },
             None => SyncAction::Open {
                 uri,
@@ -914,6 +919,15 @@ pub fn is_relevant(path: &Path, language: Language) -> bool {
         // Every compiler run writes JSON files to the target directory, wherever that is.
         return matches!(extension, Some("rs" | "toml"));
     }
+    if language == Language::Java {
+        // Builds write other files with these extensions all the time.
+        let name = path.file_name().and_then(|name| name.to_str());
+        return matches!(extension, Some("java" | "gradle" | "kts" | "toml"))
+            || matches!(
+                name,
+                Some("pom.xml" | "gradle.properties" | "gradle-wrapper.properties")
+            );
+    }
     Language::from_path(path).is_ok()
         || matches!(extension, Some("json" | "toml" | "cfg" | "mod" | "work"))
 }
@@ -931,6 +945,7 @@ fn is_in_ignored_dir(root: &Path, path: &Path) -> bool {
         "venv",
         "__pycache__",
         ".next",
+        ".gradle",
     ];
     has_dir(root, path, IGNORED_DIRS)
 }
@@ -1774,6 +1789,23 @@ mod tests {
         assert!(is_tsserver_config(Path::new("web/tsconfig.base.json")));
         assert!(!is_tsserver_config(Path::new("web/package.json")));
         assert!(!relevant("app.log", Language::TypeScript));
+        for path in [
+            "build.gradle.kts",
+            "a/B.java",
+            "pom.xml",
+            "gradle/libs.versions.toml",
+        ] {
+            assert!(relevant(path, Language::Java), "{path}");
+        }
+        // Gradle and the language server write these while they load the project.
+        for path in [
+            "bin/main/fabric.mod.json",
+            ".gradle/9.8.2/gc.properties",
+            "a/plugin.xml",
+        ] {
+            assert!(!relevant(path, Language::Java), "{path}");
+        }
+        assert!(!relevant("pom.xml", Language::Python));
     }
 
     #[test]

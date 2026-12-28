@@ -24,6 +24,10 @@ A workspace is the directory of the project and everything around it up to the r
 | The Python interpreter that servers get instead is not a link into an untrusted workspace. Without any on your `PATH`, they get a path that nobody can create. | `interpreters_linked_from_the_workspace_are_not_used`, `nobody_can_provide_a_missing_interpreter` |
 | A result that differs because the project's own TypeScript or Python environment was left out is `partial` and says so. | `results_without_the_tools_of_the_project_are_not_complete` |
 | Trusted workspaces use their own tools. | `trusted_workspaces_use_their_own_tools` |
+| `jdtls` runs the Gradle or Maven build of a project, so it does not start for an untrusted one. | `builds_only_run_in_trusted_projects` |
+| `callwake tests` only names the tests of an untrusted workspace, and does not run them. | `affected_tests_are_named_and_only_run_in_trusted_projects` |
+| `clangd` only starts a compiler to ask for its headers in a trusted workspace, and only one from your `PATH`. | `compilers_are_only_asked_in_trusted_projects` |
+| Nothing trusts a workspace but you: `callwake setup --yes` does not either. | `trust_is_only_given_when_named` |
 
 `vtsls` and `typescript-language-server` normally load the TypeScript version of the project, and BasedPyright starts the interpreter of its virtual environment. In an untrusted workspace, Callwake tells them to use their own TypeScript version and the `python` in your `PATH`.
 
@@ -34,7 +38,7 @@ A `callwake.toml` inside a repository can select a server, but never introduce a
 | Claim | Proof |
 | --- | --- |
 | `cmd`, `exec`, `shell` and `args` are rejected. | `rejects_shell_or_args_in_repo_config` |
-| `preset` only accepts the built-in servers: `vtsls`, `tsc`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer` and `gopls`. | `rejects_unknown_preset_in_repo_config` |
+| `preset` only accepts the built-in servers: `vtsls`, `tsc`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer`, `gopls`, `jdtls` and `clangd`. | `rejects_unknown_preset_in_repo_config` |
 | `command` and `binary` only accept an absolute path that you have listed in `allowlisted_binaries` in your own configuration. | `rejects_arbitrary_command_in_repo_config`, `permits_binary_explicitly_allowlisted_in_global_config` |
 | The path that you listed is the one that starts, even if the repository names a link to it. | `repositories_cannot_move_an_allowlisted_binary` |
 | A workspace cannot stand in for your own configuration, not even if you have no home directory. | `workspaces_cannot_provide_the_configuration_of_the_user` |
@@ -62,7 +66,7 @@ Each request names the workspace it belongs to, and Callwake reads source files 
 | Claim | Proof |
 | --- | --- |
 | The daemon rejects requests without an absolute workspace directory. | `requests_have_to_name_their_workspace` |
-| A path that leaves the workspace is rejected by `check`, `impact`, `context`, `outline` and `hook`, whether with `..`, as an absolute path, or through a symbolic link or junction. | `links_out_of_the_workspace_are_rejected` |
+| A path that leaves the workspace is rejected by `check`, `impact`, `rename`, `tests`, `context`, `outline` and `hook`, whether with `..`, as an absolute path, or through a symbolic link or junction. | `links_out_of_the_workspace_are_rejected` |
 | `hook --claude` checks files in the workspace of the current directory or of the project that the session of Claude Code was started in, and no others. | `claude_hook_also_covers_the_project_of_the_session`, `links_out_of_the_workspace_are_rejected` |
 | On Windows, Callwake rejects network and device paths before it opens them. Opening one would already sign you in to a foreign server. This includes links that lead there, and paths that programs understand differently, such as `\\?\C:\link\..\a.ts`. | `network_and_device_paths_are_never_opened` (Windows), `network_and_device_paths_are_recognized_without_opening_them` (Windows) |
 | The same goes for what a repository can name itself: a `.git` file or link, and the `binary` in `callwake.toml`. | `network_and_device_paths_are_never_opened` (Windows), `links_off_the_disk_are_no_git_directories` (Windows), `binaries_named_by_a_repository_are_not_opened` (Windows) |
@@ -74,6 +78,14 @@ Each request names the workspace it belongs to, and Callwake reads source files 
 | Checks of a directory do not follow links out of the workspace. | `links_out_of_the_workspace_are_not_followed` |
 | Files above 16 MiB are not read, whether source or configuration. | `oversized_files_are_not_read`, `oversized_configuration_is_not_read`, `files_are_read_up_to_the_limit` |
 | Only regular files are read, no pipes or devices. | `only_regular_files_are_read` |
+
+`rename` is the only command that changes source code.
+
+| Claim | Proof |
+| --- | --- |
+| It only replaces the old name by the new one, whatever the language server answers, and only in files of the project. | `edits_beyond_the_name_or_the_project_are_refused`, `rename_changes_all_files_and_nothing_else` |
+| If that leads to new errors, all files get their old content back. | `rename_that_breaks_something_is_undone` |
+| It does not overwrite what somebody else has written in the meantime. | `files_changed_by_others_are_not_overwritten` |
 
 ## Local IPC
 
@@ -102,17 +114,19 @@ All shells, editors and agents of your user share one daemon, and calls for the 
 
 ## Network
 
-Callwake sends no telemetry. Only `update`, `doctor` and `ui` connect to a server, always GitHub, and use the `curl` of the system for it.
+Callwake sends no telemetry. Only `update`, `doctor` and `ui` connect to GitHub, and `setup` downloads language servers from their makers. All use the `curl` of the system for it. The installers that `setup` runs, such as `npm`, have their own ways.
 
 | Claim | Proof |
 | --- | --- |
 | No library for HTTP, TLS or the like is a dependency. CI also enforces this with `cargo deny`. | `no_network_library_is_a_dependency` |
-| No code besides the updater runs `curl`, and none besides the dashboard uses sockets. | `only_update_and_dashboard_use_the_network` |
+| No code besides `update` and `setup` runs `curl`, and none besides the dashboard uses sockets. | `only_update_setup_and_dashboard_use_the_network` |
 | Requests go to `fxmacaco/callwake` on GitHub, only over HTTPS, and carry the version of Callwake but nothing about you or your code. | `requests_go_to_the_repository_and_carry_only_the_version` |
 | `doctor` and `ui` ask for the latest release at most once every 24 hours, and never with `CALLWAKE_NO_UPDATE_CHECK=1`. | `passive_check_refreshes_once_per_day`, `opting_out_skips_network_cache_and_notice` |
 | The dashboard only listens on `127.0.0.1`. | `ui_server_binds_strictly_to_loopback_and_serves_routes` |
 | It rejects foreign `Host` headers and cross-site requests to reset the statistics. | `validates_loopback_hosts_origins_and_fetch_site` |
 | Its page loads nothing from other hosts. | `dashboard_html_is_self_contained_and_carries_the_brand_mark` |
+| `setup` lists what it is going to install and change, and does nothing without your consent. | `setup_changes_nothing_without_consent` |
+| It only downloads `clangd` from GitHub and `jdtls` from the Eclipse Foundation, and only installs archives with the SHA-256 digests that are part of Callwake. | `archives_come_from_their_makers_with_a_checksum`, `other_archives_than_the_known_ones_are_refused` |
 
 `callwake ui` runs until you stop it and has no authentication. While it runs, other programs on the machine can read the recorded statistics, including workspace paths, and reset them.
 
@@ -141,6 +155,8 @@ The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace pa
 | Claim | Proof |
 | --- | --- |
 | The ledger contains no source code, symbol names or results. | `statistics_contain_no_code` |
+| For the hooks of a coding agent, the paths of edited files and the errors that were left are kept for seven days after the last use of the session. | `edits_and_state_are_kept_between_the_events` |
+| What `jdtls` knows about a project, which includes names from its code, is deleted 30 days after the last use. | `unused_data_is_deleted` |
 
 ## Resource limits
 
@@ -161,7 +177,7 @@ The [ledger](CONFIGURATION.md#files) records the tool, client name, workspace pa
 
 ## Not covered
 
-- **What a language server or compiler does itself.** `rust-analyzer` and `cargo` run build scripts and procedural macros, and follow `.cargo/config.toml` and `rust-toolchain.toml`, in every workspace. `gopls` runs `go`. Servers may follow links, read files anywhere, and connect to the network, for example to download type definitions. Callwake only limits which server starts, its environment and what of its answers is shown. Open an untrusted Rust or Go project with the same care as in an editor.
+- **What a language server or compiler does itself.** `rust-analyzer` and `cargo` run build scripts and procedural macros, and follow `.cargo/config.toml` and `rust-toolchain.toml`, in every workspace. `gopls` runs `go`. Servers may follow links, read files anywhere, and connect to the network, for example to download type definitions. Callwake only limits which server starts, its environment and what of its answers is shown. `clangd` reads `.clangd` and `compile_commands.json` of the project. Open an untrusted Rust or Go project with the same care as in an editor.
 - **Programs that you installed yourself.** Whatever is on your `PATH` outside of the workspace is trusted. If you have put a link into a workspace there, as `npm link` does, Callwake does not start it, but a language server could.
 - **Paths within flags and commands.** `RUSTFLAGS` and the like are passed on as they are, and so are relative paths in variables that may hold something else, such as `RUSTC_WRAPPER`.
 - **Memory between two measurements.** It is measured every five seconds.

@@ -1083,6 +1083,42 @@ pub mod fake_server {
                         progress("end");
                     }
                 }
+                // Finds the name in all files but those that say that they are unknown.
+                "textDocument/rename" if self.behavior == "analyzes-text" => {
+                    let (folder, _) = uri.rsplit_once('/').expect("document URI");
+                    let new_name = &message["params"]["newName"];
+                    let changes: Vec<Value> = self
+                        .files_with("price")
+                        .into_iter()
+                        .filter(|name| !self.files_with("unknown").contains(name))
+                        .map(|name| {
+                            let text = fs::read_to_string(self.root().join(&name)).expect("read");
+                            let edits: Vec<Value> = text
+                                .lines()
+                                .enumerate()
+                                .flat_map(|(line, text)| {
+                                    let places = text.match_indices("price");
+                                    places.map(move |(at, _)| (line, at))
+                                })
+                                .map(|(line, at)| {
+                                    json!({
+                                        "range": {
+                                            "start": { "line": line, "character": at },
+                                            "end": { "line": line, "character": at + 5 }
+                                        },
+                                        "newText": new_name
+                                    })
+                                })
+                                .collect();
+                            let uri = format!("{folder}/{name}");
+                            json!({
+                                "textDocument": { "uri": uri, "version": null },
+                                "edits": edits
+                            })
+                        })
+                        .collect();
+                    respond(id, json!({ "documentChanges": changes }));
+                }
                 "textDocument/references" if self.loads() => respond(id, self.references(uri)),
                 "textDocument/hover" if self.behavior == "rejects-at-shutdown" => {
                     let contents = format!("hover from server {}", self.instance);
@@ -1193,10 +1229,13 @@ pub mod fake_server {
                 .collect()
         }
 
+        fn root(&self) -> &Path {
+            self.state.ancestors().nth(2).expect("workspace root")
+        }
+
         /// The source files directly in the workspace that contain `word`.
         fn files_with(&self, word: &str) -> Vec<String> {
-            let root = self.state.ancestors().nth(2).expect("workspace root");
-            let mut found: Vec<_> = fs::read_dir(root)
+            let mut found: Vec<_> = fs::read_dir(self.root())
                 .expect("list workspace")
                 .filter_map(|entry| {
                     let entry = entry.ok()?;

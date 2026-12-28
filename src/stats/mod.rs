@@ -16,6 +16,7 @@ mod workspace;
 
 pub use self::client::{detect_client, normalize_client_label};
 pub use self::format::{format_count, format_duration_ms, format_stats_table};
+pub(crate) use self::ledger::now_unix_ms;
 pub use self::ledger::{
     CallRecord, LanguageStats, StatsLedger, StatsSnapshot, ToolStats, WorkspaceBaseline,
     MAX_RECENT_CALLS, STATS_LEDGER_VERSION,

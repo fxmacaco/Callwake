@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::SystemTime;
 
 use serde::Deserialize;
 
@@ -17,6 +18,9 @@ use crate::error::CallwakeError;
 
 /// Directory entries looked at. Larger directories are only checked in part.
 const MAX_ENTRIES: usize = 50_000;
+
+/// The same for a directory that may contain all projects of a user.
+const MAX_ENTRIES_OF_SETUP: usize = 1_000_000;
 
 /// Files read at the same time. Opening them takes much longer than reading them, in particular
 /// on Windows.
@@ -90,9 +94,91 @@ impl CheckUnit {
 /// Collects all source files below `dir`, leaving out dependencies, build output and worktrees. Links have to
 /// stay in `workspace_root`.
 pub fn collect_source_files(dir: &Path, workspace_root: &Path) -> SourceFiles {
+    read_source_files(dir, workspace_root, |_, _| ()).0
+}
+
+/// Collects source files like [`collect_source_files`], and returns what `read` makes of the text of
+/// each.
+pub fn read_source_files<T: Send>(
+    dir: &Path,
+    workspace_root: &Path,
+    read: impl Fn(&Path, String) -> T + Sync,
+) -> (SourceFiles, Vec<T>) {
     let mut found = SourceFiles::default();
     let mut candidates = Vec::new();
-    let mut entries_left = MAX_ENTRIES;
+    walk(dir, workspace_root, MAX_ENTRIES, &mut found, |_, path| {
+        candidates.push(path);
+    });
+    candidates.sort();
+    let results = keep_text_files(candidates, &mut found, &read);
+    (found, results)
+}
+
+/// Returns the source files below `dir` that were written at `time` or later, without reading any.
+pub fn source_files_written_since(
+    dir: &Path,
+    workspace_root: &Path,
+    time: SystemTime,
+) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    walk(
+        dir,
+        workspace_root,
+        MAX_ENTRIES,
+        &mut SourceFiles::default(),
+        |entry, path| {
+            let written = entry.metadata().and_then(|metadata| metadata.modified());
+            if written.is_ok_and(|written| written >= time) {
+                files.push(path);
+            }
+        },
+    );
+    files.sort();
+    files
+}
+
+/// Returns the languages of the source files below `dir`, with their number and one of the files.
+pub fn languages_in(dir: &Path) -> Vec<(Language, usize, PathBuf)> {
+    let mut found: Vec<(Language, usize, PathBuf)> = Vec::new();
+    let mut entries = SourceFiles::default();
+    walk(dir, dir, MAX_ENTRIES_OF_SETUP, &mut entries, |_, path| {
+        let Ok(language) = Language::from_path(&path) else {
+            return;
+        };
+        let language = language.session_language();
+        match found.iter_mut().find(|(known, ..)| *known == language) {
+            Some((_, count, _)) => *count += 1,
+            None => found.push((language, 1, path)),
+        }
+    });
+    found.sort_by_key(|(_, count, _)| std::cmp::Reverse(*count));
+    found
+}
+
+/// Returns true if there is a source file below `dir` for which `is_wanted` returns true.
+pub fn has_source_file(dir: &Path, is_wanted: impl Fn(&Path) -> bool) -> bool {
+    let mut found = false;
+    walk(
+        dir,
+        dir,
+        MAX_ENTRIES,
+        &mut SourceFiles::default(),
+        |_, path| {
+            found = found || is_wanted(&path);
+        },
+    );
+    found
+}
+
+/// Calls `visit` for all source files below `dir`, and notes in `found` what is left out.
+fn walk(
+    dir: &Path,
+    workspace_root: &Path,
+    max_entries: usize,
+    found: &mut SourceFiles,
+    mut visit: impl FnMut(&fs::DirEntry, PathBuf),
+) {
+    let mut entries_left = max_entries;
     let mut dirs = vec![(dir.to_path_buf(), false)];
     let mut is_first = true;
     while let Some((dir, in_output)) = dirs.pop() {
@@ -144,13 +230,10 @@ pub fn collect_source_files(dir: &Path, workspace_root: &Path) -> SourceFiles {
                     DirKind::Source => dirs.push((path, in_output)),
                 }
             } else if is_source_file(&path, in_output) {
-                candidates.push(path);
+                visit(&entry, path);
             }
         }
     }
-    candidates.sort();
-    keep_text_files(candidates, &mut found);
-    found
 }
 
 /// Returns true if the link at `path` leads to a directory.
@@ -186,6 +269,17 @@ fn is_marked_as_foreign(dir: &Path, entries: &[fs::DirEntry]) -> bool {
     })
 }
 
+/// Tells whether `path` is part of the project in `root`, and not of a dependency or a build.
+pub(crate) fn is_own_source(path: &Path, root: &Path) -> bool {
+    let dirs = path.ancestors().skip(1);
+    let mut dirs = dirs.take_while(|dir| dir.starts_with(root) && *dir != root);
+    dirs.all(|dir| {
+        let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+        let entries: Vec<_> = entries.collect();
+        !matches!(dir_kind(dir), DirKind::Ignored) && !is_marked_as_foreign(dir, &entries)
+    })
+}
+
 enum DirKind {
     Source,
     /// Normally contains generated files, but may also contain modules.
@@ -207,6 +301,7 @@ fn dir_kind(path: &Path) -> DirKind {
         "__pycache__",
         ".next",
         ".cache",
+        ".gradle",
     ];
     match path.file_name().and_then(|name| name.to_str()) {
         Some(name) if IGNORED.contains(&name) => DirKind::Ignored,
@@ -224,50 +319,60 @@ fn is_source_file(path: &Path, in_output: bool) -> bool {
 }
 
 /// What reading a source file has shown.
-#[derive(Clone, Copy)]
-enum Content {
-    Text,
+enum Content<T> {
+    Text(T),
     NotText,
     TooLarge,
     /// Deleted in the meantime.
     Gone,
 }
 
-fn content_of(file: &Path) -> Content {
+fn content_of<T>(file: &Path, read: &impl Fn(&Path, String) -> T) -> Content<T> {
     // Read to the end, because a wrong byte near it counts as well.
     match read_source_text(file) {
+        Ok(text) => Content::Text(read(file, text)),
         Err(CallwakeError::NotText(_)) => Content::NotText,
         Err(CallwakeError::FileTooLarge { .. }) => Content::TooLarge,
         Err(CallwakeError::FileNotFound(_)) => Content::Gone,
         // Checking a file that cannot be read fails, which then is part of the result.
-        _ => Content::Text,
+        Err(_) => Content::Text(read(file, String::new())),
     }
 }
 
-fn keep_text_files(candidates: Vec<PathBuf>, found: &mut SourceFiles) {
-    let mut contents = vec![None; candidates.len()];
+/// Adds the `candidates` with text to `found`, and returns what `read` makes of each.
+fn keep_text_files<T: Send>(
+    candidates: Vec<PathBuf>,
+    found: &mut SourceFiles,
+    read: &(impl Fn(&Path, String) -> T + Sync),
+) -> Vec<T> {
+    let mut contents: Vec<Option<Content<T>>> = candidates.iter().map(|_| None).collect();
     if candidates.len() >= 2 * READING_THREADS {
         let share = candidates.len().div_ceil(READING_THREADS);
         std::thread::scope(|scope| {
             for (files, contents) in candidates.chunks(share).zip(contents.chunks_mut(share)) {
-                let read = move || {
+                let work = move || {
                     for (file, content) in files.iter().zip(contents) {
-                        *content = Some(content_of(file));
+                        *content = Some(content_of(file, read));
                     }
                 };
                 // Without the thread, its share is read below.
-                let _ = std::thread::Builder::new().spawn_scoped(scope, read);
+                let _ = std::thread::Builder::new().spawn_scoped(scope, work);
             }
         });
     }
+    let mut results = Vec::new();
     for (file, content) in candidates.into_iter().zip(contents) {
-        match content.unwrap_or_else(|| content_of(&file)) {
-            Content::Text => found.files.push(file),
+        match content.unwrap_or_else(|| content_of(&file, read)) {
+            Content::Text(result) => {
+                found.files.push(file);
+                results.push(result);
+            }
             Content::NotText => found.skipped.not_text += 1,
             Content::TooLarge => found.skipped.too_large += 1,
             Content::Gone => {}
         }
     }
+    results
 }
 
 /// Splits `files` into requests that together cover all of them.

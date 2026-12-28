@@ -81,6 +81,8 @@ impl Verdict {
 pub enum ScopeKind {
     File,
     Directory,
+    /// A file or directory together with the files that depend on it.
+    Dependents,
 }
 
 /// The files a result is about. Set by the client, which selects them.

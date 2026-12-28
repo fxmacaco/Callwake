@@ -121,6 +121,11 @@ impl SessionLease {
         }
     }
 
+    /// Returns another use of the same session, which stays in the pool because of this one.
+    pub(super) fn share(&self) -> Self {
+        Self::new(&self.session)
+    }
+
     pub(super) fn since(&self) -> Instant {
         self.in_use.since()
     }
@@ -352,11 +357,12 @@ impl WorkspaceSession {
                 version,
                 replaced_end,
                 text,
+                is_same,
             } = &pending.action
             {
                 let push_baseline = self.client.lock_diagnostics()?.revision();
                 self.client
-                    .did_change(uri, *version, *replaced_end, text)
+                    .did_change(uri, *version, *replaced_end, text, *is_same)
                     .await?;
                 documents.note_edit();
                 documents.commit(&pending, push_baseline);

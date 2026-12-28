@@ -24,21 +24,28 @@ use crate::ipc::{
     ipc_endpoint_display, measure_rss_bytes, IpcRequest, IpcResponse, DAEMON_ERROR_CODE,
     DAEMON_STOPPING_CODE, PING_METHOD,
 };
+use crate::lsp::clangd::has_compile_commands;
 use crate::lsp::client::LspClient;
 use crate::lsp::diagnostics::{
     DiagnosticsStore, DiagnosticsSummary, QueryTarget, MAX_DIAGNOSTICS_CAP,
 };
 use crate::lsp::fuzzy::{is_mentioned, resolve_symbol, ResolvedSymbol};
-use crate::lsp::readiness::{LoadedAnswer, QueryScope};
+use crate::lsp::readiness::{LoadedAnswer, QueryScope, ReadinessSignal};
 use crate::lsp::settle::DiagnosticsTarget;
 use crate::lsp::uri::{display_path, uri_to_path};
 use crate::lsp::verdict::Verdict;
+use crate::tools::dependents::project_dir;
+use crate::tools::rename::contains_word;
+use crate::tools::sources::read_source_files;
 
 /// Time granted to a server to list the symbols of a document before its text is searched.
 const SYMBOL_LOOKUP_LIMIT: Duration = Duration::from_secs(3);
 
 /// Time for the file watcher to notice changes made just before a request.
 const WATCHER_DELAY: Duration = Duration::from_millis(20);
+
+/// Time for `clangd` to begin with the files of a project after it was asked about the first one.
+const INDEX_START_LIMIT: Duration = Duration::from_secs(1);
 
 /// Checks repeated because files changed in the meantime.
 pub(super) const MAX_CHECK_ATTEMPTS: usize = 3;
@@ -171,6 +178,7 @@ impl DaemonState {
             }
             "lsp/check" => self.rpc_check(req, watch).await,
             "lsp/impact" => self.rpc_impact(req, watch).await,
+            "lsp/rename" => self.rpc_rename(req, watch).await,
             "lsp/context" => self.rpc_context(req, watch).await,
             "lsp/outline" => self.rpc_outline(req, watch).await,
             other => Err(DaemonError::UnknownMethod(other.to_string()).into()),
@@ -310,16 +318,105 @@ impl DaemonState {
         let mut document = self.sync_requested_file(req, watch).await?;
         let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
 
+        let has_all_uses = self.open_uses(req, &document, symbol).await?;
         let SyncedDocument { session, uri, .. } = document;
         let client = &session.client;
-        let answer = client
+        let mut answer = client
             .answer_when_loaded(QueryScope::Project, self.cold_start(client), || async {
                 let found = requested.locate(client, &uri).await?;
                 let references = client.references(&uri, found.at.position(), true).await;
                 Ok(json!({ "found": found_json(&found), "references": references? }))
             })
             .await?;
+        answer.indexing |= !has_all_uses;
         requested.respond(&uri, answer, &["references"])
+    }
+
+    /// Returns what has to change to rename a symbol. The client decides whether to do it.
+    async fn rpc_rename(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
+        let params = &req.params;
+        let symbol = required_str_param(params, "symbol")?;
+        let new_name = required_str_param(params, "new_name")?;
+        tokio::time::sleep(WATCHER_DELAY).await;
+        let mut document = self.sync_requested_file(req, watch).await?;
+        let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
+
+        let has_all_uses = self.open_uses(req, &document, symbol).await?;
+        let SyncedDocument { session, uri, .. } = document;
+        let client = &session.client;
+        let mut answer = client
+            .answer_when_loaded(QueryScope::Project, self.cold_start(client), || async {
+                let found = requested.locate(client, &uri).await?;
+                let edit = client.rename(&uri, found.at.position(), new_name).await;
+                Ok(json!({ "found": found_json(&found), "edit": edit? }))
+            })
+            .await?;
+        answer.indexing |= !has_all_uses;
+        requested.respond(&uri, answer, &["edit"])
+    }
+
+    /// Makes sure that the server knows all files which may use `symbol`. Returns false if there are
+    /// too many of them, or it takes too long.
+    ///
+    /// Only `clangd` needs that. It looks for uses in the files that `compile_commands.json` lists
+    /// and in open ones, and most projects do not have that list.
+    async fn open_uses(
+        &self,
+        req: &IpcRequest,
+        document: &SyncedDocument,
+        symbol: &str,
+    ) -> Result<bool> {
+        let client = &document.session.client;
+        if client.progress().signal() != ReadinessSignal::EveryVersion {
+            return Ok(true);
+        }
+        let started = Instant::now();
+        let (file, symbol) = (document.path.clone(), symbol.to_string());
+        let (_, workspace_root) = requested_file(req)?;
+        let limit = self.config.max_open_documents.saturating_sub(1);
+        let find = move || {
+            if has_compile_commands(&file) {
+                return Ok(None);
+            }
+            // The last part of a qualified name.
+            let name = symbol.rsplit([':', '.']).next().unwrap_or(&symbol);
+            let project = project_dir(&file, &workspace_root);
+            let uses = |path: &Path, text: String| {
+                let is_c = matches!(Language::from_path(path), Ok(Language::C | Language::Cpp));
+                (is_c && path != file && contains_word(&text, name)).then(|| path.to_path_buf())
+            };
+            let (found, uses) = read_source_files(&project, &workspace_root, uses);
+            let mut uses: Vec<PathBuf> = uses.into_iter().flatten().collect();
+            let is_complete = uses.len() <= limit && !found.truncated;
+            uses.truncate(limit);
+            Ok(Some((uses, is_complete)))
+        };
+        let Some((uses, is_complete)) = run_blocking(find).await? else {
+            // The list is read in the background, right after the first file was opened.
+            let deadline = started + INDEX_START_LIMIT;
+            while !client.progress().seen_progress() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            return Ok(true);
+        };
+        let mut opened = Vec::new();
+        for path in uses {
+            // Goes on if the request is cancelled, like `sync_requested_file`.
+            let sync = tokio::spawn(Self::sync_file(document.session.share(), path));
+            opened.push(sync.await.map_err(DaemonError::BackgroundTask)??);
+        }
+        let deadline = started + self.cold_start(client);
+        for document in &opened {
+            let target = DiagnosticsTarget {
+                uri: &document.uri,
+                version: document.snapshot.version,
+                push_baseline: document.snapshot.push_baseline,
+                sent_at: document.snapshot.sent_at,
+                workspace_wide: false,
+            };
+            client.settle_clangd(&target, deadline).await?;
+        }
+        Ok(is_complete && Instant::now() < deadline)
     }
 
     async fn rpc_context(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {

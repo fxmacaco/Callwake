@@ -18,6 +18,8 @@ use crate::tools::{confine_to_workspace_of, format_path_display, ToolBackend};
 /// What a hook has to say about an edited file.
 pub(crate) struct HookReport {
     pub status: CheckStatus,
+    /// Why the check is not complete.
+    pub reason: Option<String>,
     /// See [`format_hook_report`].
     pub text: String,
 }
@@ -80,6 +82,7 @@ pub(crate) async fn check_edited_file(
     }
     HookReport {
         status: summary.status,
+        reason: short_reason(&summary),
         text,
     }
 }

@@ -1,5 +1,6 @@
-//! Answers the `PostToolUse` hook of Claude Code, so that the model sees the result of a check
-//! right after its edit.
+//! Answers the hooks of Claude Code: `PostToolUse`, so that the model sees the result of a check
+//! right after its edit, and `Stop`, so that it does not finish while there are errors. See
+//! [`crate::tools::guard`] for the latter, which also needs `UserPromptSubmit`.
 //!
 //! Claude Code writes an event to the standard input. Of the output of a hook, the model only gets
 //! what is in a JSON answer with exit code 0. The text of `callwake hook --file` would not reach it.
@@ -13,14 +14,22 @@ use serde_json::{json, Value};
 use crate::daemon::root::Language;
 use crate::error::{CallwakeError, Result};
 use crate::lsp::uri::display_path;
+use crate::lsp::verdict::CheckStatus;
 use crate::tools::confine_to_workspace_of;
+use crate::tools::guard::{self, Session};
 use crate::tools::hook::check_edited_file;
 
 /// The only event that comes after an edit and names the file.
 const EVENT: &str = "PostToolUse";
 
+/// Comes before Claude ends its turn, and can keep it from that.
+const STOP_EVENT: &str = "Stop";
+
+/// Comes when the user sends a message.
+const PROMPT_EVENT: &str = "UserPromptSubmit";
+
 /// Label of the client in the statistics.
-const CLIENT: &str = "Claude Code";
+pub(crate) const CLIENT: &str = "Claude Code";
 
 /// Directory in which the session was started. The current one changes with it.
 const PROJECT_DIR_ENV: &str = "CLAUDE_PROJECT_DIR";
@@ -34,7 +43,7 @@ const MAX_CONTEXT_CHARS: usize = 8_000;
 /// Messages of TypeScript can spell out types over many pages.
 const MAX_LINE_CHARS: usize = 1_000;
 
-/// Reads an event from the standard input, checks the edited file and prints the answer.
+/// Reads an event from the standard input, checks what it is about and prints the answer.
 ///
 /// Prints nothing if the event is not about a source file, because the hook runs after every edit.
 /// Fails if this is not an event that it can answer, since the hook is then set up wrong.
@@ -42,15 +51,38 @@ pub async fn execute_claude_hook(max_wait: Duration) -> Result<()> {
     let event = tokio::task::spawn_blocking(read_event)
         .await
         .map_err(io::Error::from)??;
+    match event["hook_event_name"].as_str() {
+        // Whatever this event prints would become part of the message of the user.
+        Some(PROMPT_EVENT) => return guard::begin_turn(&event),
+        Some(STOP_EVENT) => {
+            let dirs = session_dirs(&event)?;
+            return match guard::review(&event, &dirs, max_wait).await? {
+                Some(answer) => print_answer(&answer),
+                None => Ok(()),
+            };
+        }
+        _ => {}
+    }
     let Some(file) = edited_file(&event)? else {
         return Ok(());
     };
-    if Language::from_path(&file).is_err() {
+    let Ok(language) = Language::from_path(&file) else {
         return Ok(());
-    }
+    };
     let report = match base_dir(&file)? {
         Some(dir) => {
+            let session = Session::of(&event);
+            if let Some(session) = &session {
+                // The check is worth more than the memory of it.
+                let _ = session.record_edit(&file);
+            }
             let report = check_edited_file(&dir, &file, max_wait, Some(CLIENT)).await;
+            if let (CheckStatus::Unavailable, Some(reason)) = (report.status, &report.reason) {
+                let reason = format!("{}: {reason}", language.display_name());
+                if session.is_some_and(|session| !session.is_new(&reason)) {
+                    return Ok(());
+                }
+            }
             report.text
         }
         // Nothing unusual, for example for a script in a temporary directory.
@@ -65,10 +97,24 @@ pub async fn execute_claude_hook(max_wait: Duration) -> Result<()> {
             "additionalContext": shorten(&report),
         }
     });
+    print_answer(&answer)
+}
+
+fn print_answer(answer: &Value) -> Result<()> {
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{answer}")?;
     stdout.flush()?;
     Ok(())
+}
+
+/// Returns the directories that a session works in: where it is now, and where it was started.
+fn session_dirs(event: &Value) -> Result<Vec<PathBuf>> {
+    let current = event["cwd"].as_str().map(PathBuf::from);
+    let current = current.filter(|dir| dir.is_absolute());
+    let project = std::env::var_os(PROJECT_DIR_ENV).map(PathBuf::from);
+    let mut dirs = vec![current.unwrap_or(std::env::current_dir()?)];
+    dirs.extend(project.filter(|dir| dir.is_absolute()));
+    Ok(dirs)
 }
 
 fn read_event() -> Result<Value> {
@@ -97,7 +143,8 @@ fn edited_file(event: &Value) -> Result<Option<PathBuf>> {
     let name = event.get("hook_event_name").and_then(Value::as_str);
     if name != Some(EVENT) {
         return Err(CallwakeError::Protocol(format!(
-            "'callwake hook --claude' only answers {EVENT} events, not {}",
+            "'callwake hook --claude' only answers {EVENT}, {STOP_EVENT} and {PROMPT_EVENT} events, \
+             not {}",
             name.unwrap_or("one without a name")
         )));
     }
@@ -124,7 +171,7 @@ fn base_dir(file: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Cuts `report` to what Claude Code passes on, and says so.
-fn shorten(report: &str) -> String {
+pub(crate) fn shorten(report: &str) -> String {
     let mut text = String::new();
     let mut length = 0;
     let mut left_out = 0;

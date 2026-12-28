@@ -27,9 +27,11 @@ use crate::lsp::diagnostics::DiagnosticsSummary;
 use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix};
 use crate::lsp::verdict::CheckStatus;
 use crate::mcp::stdio::run_mcp_stdio;
+use crate::setup::{run_setup, SetupOptions};
 use crate::stats::{
     format_stats_table, load_default_ledger, record_tool_invocation, reset_default_ledger,
 };
+use crate::tools::affected::{execute_tests, format_tests_text, TestOutcome};
 use crate::tools::check::{
     execute_check_on, failed_check, format_check_text, resolve_check_target, CheckTarget,
 };
@@ -41,6 +43,7 @@ use crate::tools::impact::{
 };
 use crate::tools::outline::{execute_outline, format_outline_text};
 use crate::tools::path_filter::split_patterns;
+use crate::tools::rename::{execute_rename, format_rename_text, RenameOutcome};
 use crate::tools::{ToolBackend, INDEXING_WARNING};
 use crate::ui::{run_ui_server, DEFAULT_UI_PORT};
 use crate::update::{is_newer, passive_latest_version, run_update};
@@ -85,6 +88,12 @@ pub enum Commands {
     /// Find all references to a symbol, counted per file with production code first.
     Impact(ImpactArgs),
 
+    /// Rename a symbol in the whole project, unless that leads to new errors.
+    Rename(RenameArgs),
+
+    /// Find the tests that depend on changed files, and run only those.
+    Tests(TestsArgs),
+
     /// Inspect hover signature, definition, and surrounding context for a symbol.
     Context(SymbolQueryArgs),
 
@@ -99,6 +108,9 @@ pub enum Commands {
 
     /// Run local CLI check vs. warm callwake latency and footprint benchmarks.
     Bench(BenchArgs),
+
+    /// Install the language servers that the projects in a directory need, and set up all clients.
+    Setup(SetupArgs),
 
     /// Configure Tier-1 MCP clients with lossless edits, backups, and optional rules.
     Install(InstallArgs),
@@ -158,6 +170,10 @@ pub struct CheckArgs {
     /// Optional path to a source file or directory (defaults to current working directory).
     pub path: Option<PathBuf>,
 
+    /// Also check the files that directly or indirectly import what is checked.
+    #[arg(long)]
+    pub dependents: bool,
+
     /// Output structured JSON.
     #[arg(long)]
     pub json: bool,
@@ -207,6 +223,45 @@ pub struct SymbolQueryArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct RenameArgs {
+    /// Path to a source file containing the symbol.
+    pub file: PathBuf,
+
+    /// Current name of the symbol.
+    pub symbol: String,
+
+    /// Name that it gets.
+    pub new_name: String,
+
+    /// Optional 1-based line hint to disambiguate multiple occurrences.
+    #[arg(long)]
+    pub line: Option<u32>,
+
+    /// Only show what would change.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output structured JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct TestsArgs {
+    /// Paths to the changed source files.
+    #[arg(required = true)]
+    pub files: Vec<PathBuf>,
+
+    /// Run the tests, which needs the project to be in trusted_workspaces.
+    #[arg(long)]
+    pub run: bool,
+
+    /// Output structured JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct OutlineArgs {
     /// Path to the source file to outline.
     pub file: PathBuf,
@@ -222,7 +277,8 @@ pub struct HookArgs {
     #[arg(long, required_unless_present = "claude")]
     pub file: Option<PathBuf>,
 
-    /// Answer the PostToolUse hook of Claude Code, which names the file on the standard input.
+    /// Answer the hooks of Claude Code, which describe the event on the standard input: PostToolUse
+    /// checks the edited file, Stop everything that was changed and what depends on it.
     #[arg(long, conflicts_with = "file")]
     pub claude: bool,
 
@@ -288,6 +344,32 @@ pub enum ClientArg {
 pub enum PrintFormatArg {
     Json,
     Toml,
+}
+
+#[derive(Debug, Args)]
+pub struct SetupArgs {
+    /// Directory with one or more projects (defaults to current working directory).
+    pub path: Option<PathBuf>,
+
+    /// Do everything that is listed without asking, except for trusting the directory.
+    #[arg(long, short)]
+    pub yes: bool,
+
+    /// Only list what would be done.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Add the directory to trusted_workspaces, which Java projects need.
+    #[arg(long)]
+    pub trust: bool,
+
+    /// Only install language servers, and leave the configuration of clients alone.
+    #[arg(long)]
+    pub no_clients: bool,
+
+    /// Override the home directory with the configuration of clients.
+    #[arg(long)]
+    pub home: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -366,6 +448,8 @@ pub async fn run() -> Result<ExitCode> {
     match cli.command {
         Commands::Check(args) => return handle_check(args).await,
         Commands::Impact(args) => return handle_impact(args).await,
+        Commands::Rename(args) => return handle_rename(args).await,
+        Commands::Tests(args) => return handle_tests(args).await,
         Commands::Context(args) => return handle_context(args).await,
         Commands::Outline(args) => return handle_outline(args).await,
         Commands::Mcp => run_mcp_stdio().await,
@@ -382,6 +466,17 @@ pub async fn run() -> Result<ExitCode> {
             execute_claude_hook(max_wait).await
         }
         Commands::Bench(args) => handle_bench(args).await,
+        Commands::Setup(args) => {
+            let opts = SetupOptions {
+                dir: args.path.unwrap_or_else(|| PathBuf::from(".")),
+                yes: args.yes,
+                dry_run: args.dry_run,
+                trust: args.trust,
+                no_clients: args.no_clients,
+                home: args.home,
+            };
+            run_setup(&opts).await
+        }
         Commands::Install(args) => handle_install(args),
         Commands::Stats(args) => handle_stats(args),
         Commands::Ui(args) => run_ui_server(args.port, args.no_open, args.browser).await,
@@ -683,7 +778,7 @@ async fn handle_check(args: CheckArgs) -> Result<ExitCode> {
         let cwd = std::env::current_dir().ok();
         Ok(format_check_text(summary, cwd.as_deref()))
     };
-    let (target, summary) = match run_check(&backend, args.path.as_deref()).await {
+    let (target, summary) = match run_check(&backend, args.path.as_deref(), args.dependents).await {
         Ok(checked) => checked,
         Err(err) => {
             // The caller may only look at the output, which has to tell this from a result.
@@ -707,8 +802,12 @@ async fn handle_check(args: CheckArgs) -> Result<ExitCode> {
 async fn run_check(
     backend: &ToolBackend,
     path: Option<&std::path::Path>,
+    dependents: bool,
 ) -> Result<(CheckTarget, DiagnosticsSummary)> {
-    let target = resolve_check_target(path)?;
+    let mut target = resolve_check_target(path)?;
+    if dependents {
+        target = target.with_dependents();
+    }
     let summary = execute_check_on(backend, &target).await?;
     Ok((target, summary))
 }
@@ -737,6 +836,67 @@ async fn handle_impact(args: ImpactArgs) -> Result<ExitCode> {
         output.len() as u64 + 1,
     );
     Ok(print_result(&output, args.json, summary.indexing))
+}
+
+async fn handle_rename(args: RenameArgs) -> Result<ExitCode> {
+    let backend = ToolBackend::cli();
+    let started = Instant::now();
+    let rename = execute_rename(
+        &backend,
+        &args.file,
+        &args.symbol,
+        &args.new_name,
+        args.line,
+        args.dry_run,
+    );
+    let summary = tokio::select! {
+        summary = rename => summary?,
+        // Dropping it puts all files back.
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("interrupted, all files are as before");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_rename_text(&summary)
+    };
+    println!("{output}");
+    record_tool_invocation(
+        "rename",
+        Some(&args.file),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
+    Ok(match (summary.outcome, summary.status) {
+        (RenameOutcome::Undone, _) => ExitCode::FAILURE,
+        (_, None | Some(CheckStatus::Complete)) => ExitCode::SUCCESS,
+        _ => ExitCode::from(EXIT_INCOMPLETE),
+    })
+}
+
+async fn handle_tests(args: TestsArgs) -> Result<ExitCode> {
+    let started = Instant::now();
+    let tests = execute_tests(&args.files, args.run).await?;
+    let output = if args.json {
+        serde_json::to_string_pretty(&tests)?
+    } else {
+        format_tests_text(&tests, args.run)
+    };
+    println!("{output}");
+    record_tool_invocation(
+        "tests",
+        args.files.first().map(PathBuf::as_path),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
+    Ok(match tests.outcome() {
+        _ if !args.run || tests.test_files.is_empty() => ExitCode::SUCCESS,
+        TestOutcome::Passed => ExitCode::SUCCESS,
+        TestOutcome::Failed => ExitCode::FAILURE,
+        TestOutcome::NotRun => ExitCode::from(EXIT_INCOMPLETE),
+    })
 }
 
 async fn handle_context(args: SymbolQueryArgs) -> Result<ExitCode> {

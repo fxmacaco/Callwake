@@ -198,7 +198,10 @@ fn e2e_mcp_stdio_round_trip_with_custom_client() {
         .iter()
         .map(|t| t["name"].as_str().expect("tool name"))
         .collect();
-    assert_eq!(tool_names, vec!["check", "impact", "context", "outline"]);
+    assert_eq!(
+        tool_names,
+        ["check", "impact", "rename", "tests", "context", "outline"]
+    );
 
     // 4. Clean EOF shutdown with zero stderr output.
     drop(stdin);

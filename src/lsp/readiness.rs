@@ -27,6 +27,9 @@ pub const SERVER_STATUS_CAPABILITY: &str = "serverStatusNotification";
 /// does, such as an unusual version, instead of being waited for on every request.
 const MISSING_SIGNAL_LIMIT: Duration = Duration::from_secs(60);
 
+/// The same for a server that may have to download everything a project needs first.
+const MISSING_IMPORT_LIMIT: Duration = Duration::from_secs(15 * 60);
+
 /// How long a progress token announced by `window/workDoneProgress/create` counts as running
 /// before its `begin` arrives.
 const ANNOUNCED_TOKEN_LIMIT: Duration = Duration::from_secs(1);
@@ -68,6 +71,13 @@ pub enum ReadinessSignal {
     /// The server of TypeScript 7: none. It loads the project before it answers anything about a
     /// file, so its answers are always final.
     OnDemand,
+    /// `jdtls`: [`crate::lsp::java::STATUS_METHOD`] with
+    /// `ServiceReady`. It reports progress for everything it does,
+    /// also for single requests.
+    ServiceReady,
+    /// `clangd`: none for single files, because it takes each on its own and reports on every
+    /// version of it. Progress tells when it knows where symbols are used.
+    EveryVersion,
     /// Everything else: ready unless some progress is reported.
     #[default]
     ProgressOnly,
@@ -81,6 +91,8 @@ impl ReadinessSignal {
             Some("pyright" | "basedpyright") => Self::SourceScan,
             Some("vtsls" | "typescript-language-server") => Self::ProjectLoad,
             Some("tsc") => Self::OnDemand,
+            Some("jdtls") => Self::ServiceReady,
+            Some("clangd") => Self::EveryVersion,
             _ => Self::ProgressOnly,
         }
     }
@@ -173,17 +185,23 @@ impl ProgressTracker {
         if let Some(quiescent) = self.quiescent {
             return !quiescent;
         }
-        let missing_signal = !self.loaded_once
-            && self
-                .initialized_at
-                .is_none_or(|at| at.elapsed() < MISSING_SIGNAL_LIMIT);
+        let limit = match self.signal {
+            ReadinessSignal::ServiceReady => MISSING_IMPORT_LIMIT,
+            _ => MISSING_SIGNAL_LIMIT,
+        };
+        let missing_signal =
+            !self.loaded_once && self.initialized_at.is_none_or(|at| at.elapsed() < limit);
         match self.signal {
             // Single files are analyzed without knowing about the others.
             ReadinessSignal::SourceScan => scope == QueryScope::Project && missing_signal,
             ReadinessSignal::ServerStatus | ReadinessSignal::ProjectLoad => {
                 missing_signal || self.has_running_work()
             }
+            ReadinessSignal::ServiceReady => missing_signal,
             ReadinessSignal::OnDemand => false,
+            ReadinessSignal::EveryVersion => {
+                scope == QueryScope::Project && self.has_running_work()
+            }
             ReadinessSignal::ProgressOnly => self.has_running_work(),
         }
     }
@@ -329,6 +347,27 @@ impl ProgressTracker {
         true
     }
 
+    /// Processes a [`crate::lsp::java::STATUS_METHOD`] notification payload.
+    pub fn on_language_status(&mut self, params: &Value) {
+        if self.signal != ReadinessSignal::ServiceReady {
+            return;
+        }
+        match params["type"].as_str() {
+            Some("ServiceReady") => {
+                self.loaded_once = true;
+                self.generation += 1;
+                self.settle();
+            }
+            Some("ProjectStatus") => {
+                let has_failed = params["message"] != "OK";
+                self.config_problem.message = has_failed.then(|| {
+                    "the Gradle or Maven build could not be loaded without errors".to_string()
+                });
+            }
+            _ => {}
+        }
+    }
+
     /// Records a `textDocument/publishDiagnostics` notification.
     pub fn on_diagnostics_published(&mut self) {
         // `tsserver` only analyzes files once it has loaded their project.
@@ -339,7 +378,10 @@ impl ProgressTracker {
     }
 
     fn tracks_progress(&self) -> bool {
-        self.signal != ReadinessSignal::SourceScan
+        !matches!(
+            self.signal,
+            ReadinessSignal::SourceScan | ReadinessSignal::ServiceReady
+        )
     }
 
     fn note_loading_progress(&mut self) {
@@ -422,6 +464,8 @@ impl LspClient {
     {
         let deadline = Instant::now() + limit;
         let mut attempt = 0;
+        // Only one server needs to be asked for it.
+        let mut is_built = true;
         loop {
             attempt += 1;
             if !self.wait_until_loaded(scope, deadline).await? {
@@ -436,6 +480,10 @@ impl LspClient {
                 });
             }
 
+            if self.progress().signal() == ReadinessSignal::ServiceReady {
+                let left = deadline.saturating_duration_since(Instant::now());
+                is_built = self.build_java(left).await?;
+            }
             let generation = self.progress().generation();
             let answer = ask().await;
             let progress = self.progress();
@@ -448,7 +496,7 @@ impl LspClient {
                 Ok(value) => {
                     return Ok(LoadedAnswer {
                         value,
-                        indexing: !undisturbed || progress.is_loading(scope),
+                        indexing: !undisturbed || !is_built || progress.is_loading(scope),
                     })
                 }
             }
@@ -554,6 +602,42 @@ mod tests {
         // Changed manifests make the server load the project again.
         tracker.on_server_status(&status(false));
         assert_eq!(loading(&tracker), [true, true]);
+    }
+
+    #[test]
+    fn java_is_loaded_once_the_server_says_so() {
+        let status = |kind: &str, message: &str| json!({ "type": kind, "message": message });
+        let mut tracker = tracker("jdtls");
+        assert_eq!(loading(&tracker), [true, true]);
+        // It reports progress for each part of the build and for single requests.
+        tracker.on_progress("import".to_string(), "begin", "Importing");
+        tracker.on_progress("import".to_string(), "end", "");
+        tracker.on_language_status(&status("Started", "Ready"));
+        assert_eq!(loading(&tracker), [true, true]);
+        tracker.on_language_status(&status("ProjectStatus", "WARNING"));
+        assert!(tracker.config_problem.message.is_some());
+        tracker.on_language_status(&status("ProjectStatus", "OK"));
+        assert!(tracker.config_problem.message.is_none());
+
+        let generation = tracker.generation();
+        tracker.on_language_status(&status("ServiceReady", "ServiceReady"));
+        assert_ne!(tracker.generation(), generation);
+        assert_eq!(loading(&tracker), [false, false]);
+        tracker.on_progress("search".to_string(), "begin", "Searching");
+        assert_eq!(loading(&tracker), [false, false]);
+    }
+
+    #[test]
+    fn only_searches_wait_for_the_index_of_clangd() {
+        let mut tracker = tracker("clangd");
+        assert_eq!(loading(&tracker), [false, false]);
+        tracker.on_progress("index".to_string(), "begin", "indexing");
+        assert_eq!(loading(&tracker), [false, true]);
+        tracker.on_progress("index".to_string(), "end", "");
+        assert_eq!(loading(&tracker), [false, false]);
+        // Only the server for Java sends these.
+        tracker.on_language_status(&json!({ "type": "ProjectStatus", "message": "WARNING" }));
+        assert!(tracker.config_problem.message.is_none());
     }
 
     #[test]

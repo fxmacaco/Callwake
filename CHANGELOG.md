@@ -6,6 +6,40 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-28
+
+Callwake no longer only reports. It keeps Claude Code from finishing while its edits leave errors behind, renames symbols and takes that back if something breaks, and runs only the tests that a change affects. Java, C and C++ join the languages, and one command sets up everything.
+
+### Upgrading
+
+- Run `callwake setup`, or `callwake install --client claude --with-hook`, once more to add the new hooks `UserPromptSubmit` and `Stop` to Claude Code. The one for edits stays as it is.
+- `rename` is the first tool that changes code. Clients that ask before such tools run will ask for it.
+- Java projects need to be in `trusted_workspaces`, because loading them runs their Gradle or Maven build. `callwake setup <directory> --trust` adds them.
+
+### Added
+
+- **A guard at the end.** When Claude Code wants to finish, `callwake hook --claude` checks all files that were changed since your last message, by edits or by commands, and all that depend on them. With errors, it has to go on, for at most five attempts. After that, or if it leaves an error on purpose, you are told how many are left.
+- **`callwake rename`** and the MCP tool `rename` rename a symbol in the whole project. They check the changed files and all that depend on them, and restore every file if there are new errors. `--dry-run` only shows the places. Those in comments and strings are listed. A Java class takes its file along.
+- **`callwake tests`** and the MCP tool `tests` name the tests that depend on changed files, and run only those with `--run`: Vitest, Jest, Mocha, Bun, Node.js, `pytest`, `go test` and `cargo test`. Running them needs a trusted workspace.
+- **Java** with `jdtls` of the Eclipse Foundation, for Gradle and Maven projects that you trust.
+- **C and C++** with `clangd`, with or without `compile_commands.json`.
+- **`callwake setup`** looks at the languages of your projects, lists what is missing, asks, installs the language servers and sets up your clients. `clangd` and `jdtls` are downloaded from their makers and compared with checksums that are part of Callwake.
+- `callwake check --dependents`, and `dependents` for the MCP tool, also check all files that import what is checked, directly or through others.
+- `callwake doctor` shows Java and C++.
+
+### Changed
+
+- The MCP server has six tools instead of four. Their schema has 2,540 characters instead of 1,530.
+- `callwake install --with-hook` sets up three events of Claude Code instead of one.
+- `check` on a directory now includes its Java, C and C++ files. Without a server for them, the result is `partial` or `unavailable`.
+- The rules that `install --with-rules` adds mention `rename` and `tests`.
+- `callwake update` gives a slow disk three minutes instead of one to unpack the release.
+
+### Fixed
+
+- If the files of a language could not be checked at all, for example because its server is missing, Claude Code got the same message after every edit. It is now told once in a session.
+- `.gradle`, where Gradle keeps its caches, is no longer searched for source files.
+
 ## [0.9.0] - 2026-12-28
 
 TypeScript 7 works, and every check of a TypeScript project now says so if it was not made by the version of the project. Callwake also notices installed packages, and no longer leaves a language server running that keeps a processor busy.

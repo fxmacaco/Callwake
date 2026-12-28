@@ -47,7 +47,9 @@ impl WaitLimits {
             .unwrap_or(Duration::from_secs(match language {
                 // Runs Cargo and build scripts before it can analyze anything.
                 Language::Rust => 30,
-                Language::Go => 20,
+                Language::Go | Language::C | Language::Cpp => 20,
+                // Runs Gradle or Maven, which may download the libraries of the project first.
+                Language::Java => 45,
                 Language::TypeScript | Language::JavaScript | Language::Python => 15,
             }))
     }
@@ -288,6 +290,12 @@ impl LspClient {
             return Ok(still_loading());
         }
 
+        match self.progress().signal() {
+            ReadinessSignal::ServiceReady => return self.settle_java(target.uri, deadline).await,
+            ReadinessSignal::EveryVersion => return self.settle_clangd(target, deadline).await,
+            _ => {}
+        }
+
         let mut activity = self.subscribe_activity();
         let mut settle_count = self.progress().settle_count();
         let mut refreshes = self.diagnostic_refreshes();
@@ -347,6 +355,8 @@ impl LspClient {
                     ReadinessSignal::ProjectLoad => !published || self.supports_pull_diagnostics(),
                     ReadinessSignal::ServerStatus
                     | ReadinessSignal::OnDemand
+                    | ReadinessSignal::ServiceReady
+                    | ReadinessSignal::EveryVersion
                     | ReadinessSignal::ProgressOnly => false,
                 };
                 let observation = Observation {

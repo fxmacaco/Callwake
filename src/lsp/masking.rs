@@ -284,6 +284,14 @@ fn open_literal(src: &[u8], at: usize, language: Language) -> (Literal, usize) {
                 return (literal, prefix.len());
             }
         }
+        Language::Java => {
+            if src[at..].starts_with(b"\"\"\"") {
+                literal.repeat = 3;
+                literal.multiline = true;
+            }
+        }
+        // Raw strings of C++ are rare, and end at their first quote here.
+        Language::C | Language::Cpp => {}
     }
     (literal, 0)
 }

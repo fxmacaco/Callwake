@@ -6,6 +6,7 @@ use serde_json::Value;
 
 use crate::daemon::root::{is_in_nested_worktree, is_path_within_root};
 use crate::lsp::encoding::{Position, Range};
+use crate::lsp::java;
 use crate::lsp::uri::uri_to_path;
 use crate::lsp::verdict::{CheckScope, CheckStatus, Verdict};
 
@@ -77,6 +78,12 @@ impl DiagnosticItem {
             .get("source")
             .and_then(Value::as_str)
             .map(ToString::to_string);
+        let code = match source.as_deref() {
+            Some("Java") => code
+                .and_then(|code| java::code_name(&code))
+                .map(String::from),
+            _ => code,
+        };
 
         Some(Self {
             uri,
@@ -222,6 +229,8 @@ struct UriDiagnosticsEntry {
     push_version: Option<i64>,
     /// The server had nothing left to analyze after the latest `publishDiagnostics`.
     push_is_final: bool,
+    /// Why the latest `publishDiagnostics` may lack errors.
+    push_gap: Option<&'static str>,
     /// The file lies outside the workspace root or in another worktree.
     external: bool,
     /// The file lies in a linked worktree below the workspace root.
@@ -275,7 +284,13 @@ impl DiagnosticsStore {
 
     /// Replaces pushed diagnostics for `uri` from a `textDocument/publishDiagnostics`
     /// notification, recording its optional document `version`.
-    pub fn update_push(&mut self, uri: String, version: Option<i64>, items: Vec<DiagnosticItem>) {
+    pub fn update_push(
+        &mut self,
+        uri: String,
+        version: Option<i64>,
+        mut items: Vec<DiagnosticItem>,
+    ) {
+        let gap = java::take_gap(&mut items);
         self.revision += 1;
         let revision = self.revision;
         let entry = self.entry(uri);
@@ -283,6 +298,7 @@ impl DiagnosticsStore {
         entry.push_revision = revision;
         entry.push_version = version;
         entry.push_is_final = false;
+        entry.push_gap = gap;
         entry.pushed_since_pull = true;
     }
 
@@ -419,6 +435,18 @@ impl DiagnosticsStore {
         self.by_uri
             .get(uri)
             .is_some_and(|e| !e.push_items.is_empty())
+    }
+
+    /// Returns true if the latest push for `uri` has a message that contains `text`.
+    pub fn push_gap(&self, uri: &str) -> Option<&'static str> {
+        self.by_uri.get(uri)?.push_gap
+    }
+
+    /// Returns the first message with `code` in the latest push for `uri`.
+    pub fn push_message_with_code(&self, uri: &str, code: &str) -> Option<&str> {
+        let mut items = self.by_uri.get(uri)?.push_items.iter();
+        let found = items.find(|item| item.code.as_deref() == Some(code))?;
+        found.message.lines().next()
     }
 
     /// Returns true when non-empty pulled diagnostics are stored for `uri`.

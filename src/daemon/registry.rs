@@ -18,6 +18,7 @@ use crate::daemon::trust::{is_native_typescript, WithheldTools, WorkspaceTrust, 
 use crate::environment::{self, ClientEnv};
 use crate::error::{CallwakeError, Result};
 use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix};
+use crate::setup;
 
 /// Built-in trusted language server preset definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +98,20 @@ pub const BUILTIN_PRESETS: &[ServerPreset] = &[
         languages: &[Language::Go],
         install_hint: "go install golang.org/x/tools/gopls@latest",
     },
+    ServerPreset {
+        id: "jdtls",
+        binary_name: "jdtls",
+        default_args: &[],
+        languages: &[Language::Java],
+        install_hint: "callwake setup",
+    },
+    ServerPreset {
+        id: "clangd",
+        binary_name: "clangd",
+        default_args: &[],
+        languages: &[Language::Cpp, Language::C],
+        install_hint: "callwake setup",
+    },
 ];
 
 /// Returns the server to suggest to users who have none for `language`. `has_old_typescript` tells
@@ -108,6 +123,8 @@ fn suggested_preset(language: Language, has_old_typescript: bool) -> Option<&'st
         Language::Python => "pyright",
         Language::Rust => "rust-analyzer",
         Language::Go => "gopls",
+        Language::Java => "jdtls",
+        Language::C | Language::Cpp => "clangd",
     })
 }
 
@@ -269,8 +286,8 @@ pub fn ignored_settings(toml_str: &str) -> Vec<String> {
             ));
         }
     }
-    use Language::{Go, Python, Rust, TypeScript};
-    let languages = [TypeScript, Python, Rust, Go];
+    use Language::{Cpp, Go, Java, Python, Rust, TypeScript};
+    let languages = [TypeScript, Python, Rust, Go, Java, Cpp];
     for (key, item) in entries("presets") {
         let language = languages
             .iter()
@@ -646,6 +663,8 @@ pub enum ResolutionSource {
     ClientPath,
     SystemPath,
     AllowlistedConfig,
+    /// Installed by `callwake setup`.
+    Setup,
 }
 
 impl ResolutionSource {
@@ -657,6 +676,7 @@ impl ResolutionSource {
             Self::ClientPath => "client PATH",
             Self::SystemPath => "PATH",
             Self::AllowlistedConfig => "allowlisted in config",
+            Self::Setup => "callwake setup",
         }
     }
 }
@@ -673,9 +693,15 @@ pub struct SearchPath {
 }
 
 impl SearchPath {
-    /// Uses `client_path`, if any, followed by the `PATH` of this process.
+    /// Uses `client_path`, if any, followed by the `PATH` of this process and what `callwake setup`
+    /// has installed.
     pub fn from_env(client_path: Option<&str>) -> Self {
-        Self::new(client_path, env::var_os("PATH").as_deref())
+        let mut search = Self::new(client_path, env::var_os("PATH").as_deref());
+        let own = setup::installed_dirs().into_iter();
+        search
+            .dirs
+            .extend(own.map(|dir| (dir, ResolutionSource::Setup)));
+        search
     }
 
     /// Starts servers with the variables of the client.
@@ -1014,6 +1040,57 @@ pub fn resolve_server(
     })
 }
 
+/// Whether there is a server for a project.
+pub enum ServerSearch {
+    Found(Box<ResolvedServer>),
+    /// The one to install.
+    Missing(&'static ServerPreset),
+}
+
+/// Looks for a server for the files in `language` of the project in `root`, or for one to install.
+pub fn search_server(
+    language: Language,
+    root: &Path,
+    global: &GlobalConfig,
+) -> Result<ServerSearch> {
+    let repo = load_repo_config(root, global)?;
+    let search = SearchPath::from_env(None);
+    match resolve_server(language, root, global, repo.as_ref(), &search) {
+        Ok(server) => Ok(ServerSearch::Found(Box::new(server))),
+        Err(CallwakeError::ServerNotFound { install_hint, .. }) => presets_for_language(language)
+            .into_iter()
+            .find(|preset| preset.install_hint == install_hint)
+            .map(ServerSearch::Missing)
+            .ok_or_else(|| CallwakeError::Config(format!("install one with: {install_hint}"))),
+        Err(err) => Err(err),
+    }
+}
+
+/// Adds `dir` to `trusted_workspaces` in the text of the global configuration.
+pub fn add_trusted_workspace(toml_str: &str, dir: &str) -> Result<String> {
+    let invalid =
+        |problem: &str| CallwakeError::Config(format!("invalid global config TOML: {problem}"));
+    // Reports what is wrong with the file instead of adding to it.
+    parse_global_config(toml_str)?;
+    let mut doc = toml_str
+        .parse::<DocumentMut>()
+        .map_err(|err| invalid(&err.to_string()))?;
+    let mut table = toml_edit::Table::new();
+    table.set_implicit(false);
+    let security = doc
+        .entry("security")
+        .or_insert(Item::Table(table))
+        .as_table_like_mut()
+        .ok_or_else(|| invalid("'security' is not a table"))?;
+    security
+        .entry("trusted_workspaces")
+        .or_insert(toml_edit::value(toml_edit::Array::new()))
+        .as_array_mut()
+        .ok_or_else(|| invalid("'trusted_workspaces' is not a list"))?
+        .push(dir);
+    Ok(doc.to_string())
+}
+
 /// Identifies the servers and tools outside of the workspace that `search` leads to, and the
 /// variables they get. Clients with the same id can share a server.
 ///
@@ -1032,6 +1109,8 @@ pub fn toolchain_id(
         Language::TypeScript | Language::JavaScript => &["node"],
         Language::Rust => &["cargo", "rustc"],
         Language::Go => &["go"],
+        Language::Java => &["java"],
+        Language::C | Language::Cpp => &[],
     };
     let servers = presets_for_language(language)
         .into_iter()
@@ -1288,6 +1367,8 @@ pub fn tools_in_use(dir: &Path, global: &GlobalConfig) -> Vec<ToolInUse> {
         Language::Python,
         Language::Rust,
         Language::Go,
+        Language::Java,
+        Language::Cpp,
     ] {
         let root = language_root(dir, language);
         let tool = |name: &str, path, source, problem| ToolInUse {
@@ -1360,7 +1441,7 @@ args = ["--malicious"]
             ),
             (
                 "[servers.javascript]\npreset = \"vtsls\"\n",
-                "unknown key 'javascript' in [servers], expected go, python, rust, typescript",
+                "unknown key 'javascript' in [servers], expected cpp, go, java, python, rust, typescript",
             ),
             (
                 "servers = { rust = { presett = \"rust-analyzer\" } }\n",

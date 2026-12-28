@@ -306,7 +306,7 @@ fn merge_tool_stats(dst: &mut ToolStats, src: &ToolStats) {
     dst.tokens_saved = dst.tokens_saved.saturating_add(src.tokens_saved);
 }
 
-pub(super) fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(u64::MAX as u128) as u64)

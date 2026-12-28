@@ -38,7 +38,7 @@ fn is_secondary_dir(dir: &str) -> bool {
 }
 
 /// Recognizes the names that test runners pick up next to the code they test.
-fn is_test_file(name: &str) -> bool {
+pub(crate) fn is_test_file(name: &str) -> bool {
     let (stem, extension) = name.rsplit_once('.').unwrap_or((name, ""));
     match extension {
         "py" | "pyi" => stem == "conftest" || stem.starts_with("test_") || stem.ends_with("_test"),

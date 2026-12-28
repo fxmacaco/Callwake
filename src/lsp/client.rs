@@ -30,6 +30,7 @@ use crate::lsp::readiness::{
 };
 use crate::lsp::untrusted::{initialization_options, python_problem, typescript_problem};
 use crate::lsp::uri::{normalize_uri, uri_to_path};
+use crate::lsp::{clangd, java};
 
 /// Hard frame size cap (64 MB) for incoming and outgoing LSP JSON-RPC messages.
 pub const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -188,6 +189,9 @@ pub fn default_initialization_options(language: Language) -> Value {
                 "-.venv"
             ]
         }),
+        Language::Java => java::initialization_options(),
+        // See `lsp::clangd` for the options that depend on the installed compilers.
+        Language::C | Language::Cpp => json!({}),
     }
 }
 
@@ -214,6 +218,8 @@ pub fn workspace_settings(language: Language, options: Value) -> Value {
             settings["formattingOptions"] = json!({});
             settings
         }
+        Language::Java => options["settings"].clone(),
+        Language::C | Language::Cpp => options,
     }
 }
 
@@ -780,6 +786,19 @@ async fn supervise(
     ended.send_replace(true);
 }
 
+/// Returns the program and arguments that start `server` for the project in `root`.
+fn launch_command(server: &ResolvedServer, root: &Path) -> Result<(PathBuf, Vec<String>)> {
+    match server.known_preset_id() {
+        Some("jdtls") => java::launch_command(server, root),
+        Some("clangd") => {
+            let (program, mut args) = server.launch_command();
+            args.extend(clangd::extra_args(server));
+            Ok((program, args))
+        }
+        _ => Ok(server.launch_command()),
+    }
+}
+
 /// Asynchronous LSP 3.17 JSON-RPC 2.0 client managing a child language server process.
 pub struct LspClient {
     processes: Arc<ProcessTree>,
@@ -803,6 +822,10 @@ pub struct LspClient {
     typescript_version: OnceLock<Option<String>>,
     /// Until when to wait for reports on the project configurations in these directories.
     config_reports: Mutex<HashMap<PathBuf, Instant>>,
+    /// Compiler options for C and C++ files that nothing is known about.
+    pub(super) fallback_flags: Vec<String>,
+    /// Whether the project contains C, but no C++, once that is known.
+    pub(super) is_c_project: OnceLock<bool>,
 }
 
 impl LspClient {
@@ -825,10 +848,11 @@ impl LspClient {
     ) -> Result<Self> {
         let (options, (program, args), withheld) = {
             let server = server.clone();
+            let root = workspace_root.to_path_buf();
             tokio::task::spawn_blocking(move || {
                 Ok::<_, CallwakeError>((
                     initialization_options(&server, language)?,
-                    server.launch_command(),
+                    launch_command(&server, &root)?,
                     server.withheld(),
                 ))
             })
@@ -971,6 +995,9 @@ impl LspClient {
             withheld,
             typescript_version: OnceLock::new(),
             config_reports: Mutex::default(),
+            fallback_flags: serde_json::from_value(options["fallbackFlags"].clone())
+                .unwrap_or_default(),
+            is_c_project: OnceLock::new(),
         };
 
         let init_result =
@@ -992,6 +1019,10 @@ impl LspClient {
         }
         client.initialized_at = Instant::now();
         Ok(client)
+    }
+
+    pub(super) fn diagnostics_root(&self) -> &Path {
+        &self.diagnostics_root
     }
 
     /// All processes of the server.
@@ -1135,6 +1166,12 @@ impl LspClient {
                     },
                     "diagnostics": {
                         "refreshSupport": true
+                    },
+                    // The answers to a request for a new name. See `tools::rename`, which only
+                    // accepts the second operation. The server for Java wants all or none.
+                    "workspaceEdit": {
+                        "documentChanges": true,
+                        "resourceOperations": ["create", "rename", "delete"]
                     }
                 },
                 "textDocument": {
@@ -1143,7 +1180,8 @@ impl LspClient {
                         "dynamicRegistration": false
                     },
                     "publishDiagnostics": {
-                        "relatedInformation": true
+                        "relatedInformation": true,
+                        "versionSupport": true
                     },
                     "diagnostic": {
                         "dynamicRegistration": false
@@ -1155,6 +1193,7 @@ impl LspClient {
                         "linkSupport": true
                     },
                     "references": {},
+                    "rename": {},
                     "documentSymbol": {
                         "hierarchicalDocumentSymbolSupport": true
                     }
@@ -1187,7 +1226,12 @@ impl LspClient {
     }
 
     /// Like [`Self::request`] with another limit for each attempt.
-    async fn request_within(&self, method: &str, params: Value, limit: Duration) -> Result<Value> {
+    pub(crate) async fn request_within(
+        &self,
+        method: &str,
+        params: Value,
+        limit: Duration,
+    ) -> Result<Value> {
         let mut attempt = 0usize;
         loop {
             attempt += 1;
@@ -1291,13 +1335,15 @@ impl LspClient {
         .await
     }
 
-    /// Replaces the content of a document, which so far ends at `replaced_end`, by `text`.
+    /// Replaces the content of a document, which so far ends at `replaced_end`, by `text`. If that
+    /// is the same, the new version is about changes of other files.
     pub async fn did_change(
         &self,
         uri: &str,
         version: i32,
         replaced_end: Position,
         text: &str,
+        is_same: bool,
     ) -> Result<()> {
         let mut change = json!({ "text": text });
         // Without a range, `vtsls` 0.3.0 only replaces as many lines as the new text has. The rest
@@ -1310,24 +1356,26 @@ impl LspClient {
                 "end": replaced_end
             });
         }
-        self.notify(
-            "textDocument/didChange",
-            json!({
-                "textDocument": {
-                    "uri": uri,
-                    "version": version
-                },
-                "contentChanges": [change]
-            }),
-        )
-        .await
+        let mut params = json!({
+            "textDocument": {
+                "uri": uri,
+                "version": version
+            },
+            "contentChanges": [change]
+        });
+        if is_same && self.progress().signal() == ReadinessSignal::EveryVersion {
+            // Without it, `clangd` stays silent if no header has changed.
+            params["forceRebuild"] = json!(true);
+        }
+        self.notify("textDocument/didChange", params).await
     }
 
     /// Reports that the document on disk matches its synced content, for servers that ask
     /// for save notifications. Some only run their full analysis at this point.
     pub async fn did_save(&self, uri: &str, text: &str) -> Result<()> {
         let sync = self.capabilities.text_document_sync;
-        if !sync.save {
+        // `clangd` would look at all other open files, and drop what it was asked to do for them.
+        if !sync.save || self.progress().signal() == ReadinessSignal::EveryVersion {
             return Ok(());
         }
         let mut params = json!({ "textDocument": { "uri": uri } });
@@ -1499,7 +1547,9 @@ impl LspClient {
                 let used = self.used_typescript().await?;
                 Box::new(move || typescript_problem(&trust.typescript()?, used.as_deref()))
             }
-            Language::Rust | Language::Go => return Ok(None),
+            Language::Rust | Language::Go | Language::Java | Language::C | Language::Cpp => {
+                return Ok(None)
+            }
         };
         // Looks at the file system every time, because packages may be installed at any time.
         Ok(tokio::task::spawn_blocking(find)
@@ -1709,6 +1759,20 @@ impl LspClient {
         .await
     }
 
+    /// Asks what has to change to give the symbol at `pos` another name. Changes nothing.
+    pub async fn rename(&self, uri: &str, pos: Position, new_name: &str) -> Result<Value> {
+        self.request_within(
+            "textDocument/rename",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": { "line": pos.line, "character": pos.character },
+                "newName": new_name
+            }),
+            REFERENCES_TIMEOUT,
+        )
+        .await
+    }
+
     pub async fn document_symbol(&self, uri: &str) -> Result<Value> {
         self.request(
             "textDocument/documentSymbol",
@@ -1872,6 +1936,23 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
             let title = params["value"]["title"].as_str().unwrap_or_default();
             if let Ok(mut tracker) = connection.progress.lock() {
                 tracker.on_progress(token, kind, title);
+            }
+            connection.signal_activity();
+        }
+        clangd::FILE_STATUS_METHOD => {
+            let uri = params["uri"].as_str().unwrap_or_default();
+            if params["state"] == "idle" {
+                let uri = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
+                if let Ok(mut store) = connection.diagnostics.lock() {
+                    let latest = store.push_revision(&uri);
+                    store.mark_push_final(&uri, latest);
+                }
+                connection.signal_activity();
+            }
+        }
+        java::STATUS_METHOD => {
+            if let Ok(mut tracker) = connection.progress.lock() {
+                tracker.on_language_status(params);
             }
             connection.signal_activity();
         }

@@ -238,7 +238,7 @@ footer { border-top: 1px solid var(--line); }
 <header class="top">
   <div class="wrap">
     <a class="lockup" href="#top" aria-label="Callwake, back to top"><img src="logo-dark.svg" width="32" height="32" alt="">Callwake</a>
-    <span class="ver mono">0.9.0</span>
+    <span class="ver mono">1.0.0</span>
     <details class="menu">
       <summary>Menu</summary>
       <nav aria-label="Sections">
@@ -379,7 +379,7 @@ footer { border-top: 1px solid var(--line); }
     </table>
     <table class="facts">
       <caption class="sr">Footprint of Callwake</caption>
-      <tr><th scope="row">MCP schema, all four tools</th><td>About 383 tokens at 4 characters each</td><td>1,530 chars</td></tr>
+      <tr><th scope="row">MCP schema, all six tools</th><td>About 635 tokens at 4 characters each</td><td>2,540 chars</td></tr>
       <tr><th scope="row">Daemon status round trip</th><td>Windows 11, process start included, version 0.7.0</td><td>18.7 ms</td></tr>
       <tr><th scope="row">Binary</th><td>Windows x64, release archive unpacked</td><td>about 2.2 MB</td></tr>
     </table>
@@ -397,7 +397,7 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span></pre>
 <section class="ref" id="mcp">
   <div class="wrap">
     <h2>MCP server and CLI</h2>
-    <p>The same four queries are available to MCP clients as tools and to you as commands. The full tool schema is 1,530 characters, about 383 tokens.</p>
+    <p>The same six tools are available to MCP clients and to you as commands. The full tool schema is 2,540 characters, about 635 tokens.</p>
     <div class="pair">
       <div>
         <h3>Connect an MCP client</h3>
@@ -416,11 +416,13 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span></pre>
         <p><code>callwake install <span class="nb">--print-config</span> json</code> prints the same snippet, and <code>toml</code> prints it for TOML clients.</p>
       </div>
       <div>
-        <h3>Four tools, four commands</h3>
+        <h3>Six tools, six commands</h3>
         <p>Each one is an MCP tool and a subcommand with the same name.</p>
         <table class="list">
           <tr><th scope="row"><code>check</code></th><td>Diagnostics for a file or directory, errors first, up to 20</td></tr>
           <tr><th scope="row"><code>impact</code></th><td>References to a symbol, counted per file, production code first</td></tr>
+          <tr><th scope="row"><code>rename</code></th><td>Renames a symbol in the whole project, and undoes it if that leads to new errors</td></tr>
+          <tr><th scope="row"><code>tests</code></th><td>Finds and runs only the tests that depend on changed files</td></tr>
           <tr><th scope="row"><code>context</code></th><td>Type signature, documentation and definition of a symbol</td></tr>
           <tr><th scope="row"><code>outline</code></th><td>Symbols in a file with their line ranges</td></tr>
         </table>
@@ -428,6 +430,8 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span></pre>
           <div class="cap"><span>Shell</span><button type="button" data-copy="cli">Copy</button></div>
           <pre id="cli">callwake check src/router.ts
 callwake impact src/router.ts match <span class="nb">--summary-only</span>
+callwake rename src/router.ts match lookup
+callwake tests src/router.ts
 callwake context src/router.ts match
 callwake outline src/router.ts</pre>
         </div>
@@ -437,12 +441,14 @@ callwake outline src/router.ts</pre>
     <div class="pair stack">
       <div>
         <h3>Supported language servers</h3>
-        <p>Callwake uses the servers installed on your machine and has no type checker of its own. They are listed in order of preference, and a server installed in the project comes first once you trust the project.</p>
+        <p>Callwake uses the servers installed on your machine and has no type checker of its own. <code>callwake setup</code> installs those that your projects need. They are listed in order of preference, and a server installed in the project comes first once you trust the project.</p>
         <table class="list">
           <tr><th scope="row">TypeScript, JavaScript</th><td><code>vtsls</code>, <code>tsc</code> of TypeScript 7, <code>typescript-language-server</code></td></tr>
           <tr><th scope="row">Python</th><td><code>basedpyright</code>, <code>pyright</code></td></tr>
           <tr><th scope="row">Rust</th><td><code>rust-analyzer</code>, and <code>cargo</code> for <code>check</code></td></tr>
           <tr><th scope="row">Go</th><td><code>gopls</code></td></tr>
+          <tr><th scope="row">Java</th><td><code>jdtls</code>, in projects that you trust</td></tr>
+          <tr><th scope="row">C, C++</th><td><code>clangd</code></td></tr>
         </table>
       </div>
       <div>

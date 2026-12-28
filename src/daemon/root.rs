@@ -15,7 +15,20 @@ pub enum Language {
     Python,
     Rust,
     Go,
+    Java,
+    C,
+    Cpp,
 }
+
+/// Files that describe a build of Java. Those of a part of a project come with one for the whole.
+const JAVA_MANIFESTS: &[&str] = &[
+    "settings.gradle",
+    "settings.gradle.kts",
+    "build.gradle",
+    "build.gradle.kts",
+    "pom.xml",
+    ".classpath",
+];
 
 impl Language {
     /// Infers `Language` from a file path extension.
@@ -32,6 +45,10 @@ impl Language {
             "py" | "pyi" => Ok(Self::Python),
             "rs" => Ok(Self::Rust),
             "go" => Ok(Self::Go),
+            "java" => Ok(Self::Java),
+            "c" => Ok(Self::C),
+            // Headers may belong to either, and C++ understands nearly all of C.
+            "h" | "hh" | "hpp" | "hxx" | "cc" | "cpp" | "cxx" | "inl" | "ipp" => Ok(Self::Cpp),
             _ => Err(CallwakeError::LanguageUnsupported(
                 path.display().to_string(),
             )),
@@ -56,6 +73,9 @@ impl Language {
             Self::Python => "python",
             Self::Rust => "rust",
             Self::Go => "go",
+            Self::Java => "java",
+            Self::C => "c",
+            Self::Cpp => "cpp",
         }
     }
 
@@ -66,6 +86,8 @@ impl Language {
             Self::Python => "python",
             Self::Rust => "rust",
             Self::Go => "go",
+            Self::Java => "java",
+            Self::C | Self::Cpp => "cpp",
         }
     }
 
@@ -77,15 +99,20 @@ impl Language {
             Self::Python => "python",
             Self::Rust => "rust",
             Self::Go => "go",
+            Self::Java => "java",
+            Self::C => "c",
+            Self::Cpp => "c++",
         }
     }
 
     /// Returns the language identifying the server session that handles this one.
     ///
-    /// One TypeScript server process covers JavaScript too, so both share a session.
+    /// One TypeScript server process covers JavaScript too, so both share a session. The same goes
+    /// for C and C++.
     pub fn session_language(self) -> Self {
         match self {
             Self::JavaScript => Self::TypeScript,
+            Self::C => Self::Cpp,
             other => other,
         }
     }
@@ -99,6 +126,11 @@ impl Language {
             Self::Python => (&["pyproject.toml", "pyrightconfig.json"], &[]),
             Self::Rust => (&["Cargo.toml"], &[]),
             Self::Go => (&["go.mod"], &[]),
+            Self::Java => (JAVA_MANIFESTS, &[]),
+            Self::C | Self::Cpp => (
+                &["compile_commands.json", "compile_flags.txt", ".clangd"],
+                &["CMakeLists.txt", "Makefile", "meson.build"],
+            ),
         }
     }
 }
@@ -115,7 +147,14 @@ pub fn is_source_in_output(path: &Path) -> bool {
                 .iter()
                 .any(|end| name.ends_with(end))
         }
-        Ok(Language::Rust | Language::Go | Language::Python) => true,
+        Ok(
+            Language::Rust
+            | Language::Go
+            | Language::Python
+            | Language::Java
+            | Language::C
+            | Language::Cpp,
+        ) => true,
     }
 }
 
@@ -409,15 +448,30 @@ pub fn resolve_workspace_root(base_dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
+const PRIMARY_MANIFESTS: &[&str] = &[
+    "Cargo.toml",
+    "tsconfig.json",
+    "jsconfig.json",
+    "pyproject.toml",
+    "pyrightconfig.json",
+    "go.mod",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "build.gradle",
+    "build.gradle.kts",
+    "pom.xml",
+    "compile_commands.json",
+    "compile_flags.txt",
+    "CMakeLists.txt",
+];
+
+/// Returns true if `dir` contains the manifest of a project in any language.
+pub fn has_any_manifest(dir: &Path) -> bool {
+    let mut names = PRIMARY_MANIFESTS.iter().chain(&["package.json"]);
+    names.any(|name| is_file_on_disk(&dir.join(name)))
+}
+
 fn find_nearest_any_manifest(start_dir: &Path) -> Option<PathBuf> {
-    const PRIMARY_MANIFESTS: &[&str] = &[
-        "Cargo.toml",
-        "tsconfig.json",
-        "jsconfig.json",
-        "pyproject.toml",
-        "pyrightconfig.json",
-        "go.mod",
-    ];
     let mut fallback_hit: Option<PathBuf> = None;
 
     for ancestor in start_dir.ancestors() {

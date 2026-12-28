@@ -251,31 +251,76 @@ fn hooks_of(group: &Value) -> impl Iterator<Item = &Value> {
     hooks.into_iter().flatten()
 }
 
-/// Adds `callwake hook --claude` to what Claude Code runs after an edit, unless it is there already.
+/// A hook in the settings of Claude Code.
+struct ClaudeHook {
+    event: &'static str,
+    /// The tools after which it runs, for events about tools.
+    matcher: Option<&'static str>,
+    args: &'static [&'static str],
+    /// In seconds. Longer than the hook waits for a result.
+    timeout: u32,
+}
+
+/// See `tools::claude_hook` for what they do.
+const CLAUDE_HOOKS: [ClaudeHook; 3] = [
+    ClaudeHook {
+        event: "PostToolUse",
+        matcher: Some("Edit|Write"),
+        args: &["hook", "--claude"],
+        timeout: 60,
+    },
+    ClaudeHook {
+        event: "UserPromptSubmit",
+        matcher: None,
+        args: &["hook", "--claude"],
+        timeout: 10,
+    },
+    ClaudeHook {
+        event: "Stop",
+        matcher: None,
+        args: &["hook", "--claude", "--max-wait", "90"],
+        timeout: 120,
+    },
+];
+
+/// Adds `callwake hook --claude` to what Claude Code runs on each of its events, unless it is there
+/// already.
 pub fn upsert_claude_hook_json(raw: &str) -> Result<(String, bool)> {
     let mut root = parse_json_object(raw)?;
     let hooks = member(&mut root, "hooks", || Value::Object(Map::new()));
     let hooks = hooks
         .as_object_mut()
         .ok_or_else(|| CallwakeError::Config("expected 'hooks' to be a JSON object".to_string()))?;
-    let groups = member(hooks, "PostToolUse", || Value::Array(Vec::new()));
-    let groups = groups.as_array_mut().ok_or_else(|| {
-        CallwakeError::Config("expected 'hooks.PostToolUse' to be a JSON array".to_string())
-    })?;
-    if groups.iter().flat_map(hooks_of).any(is_claude_hook) {
-        return Ok((raw.to_string(), false));
-    }
-    groups.push(json!({
-        "matcher": "Edit|Write",
-        "hooks": [{
+    let mut is_changed = false;
+    for hook in &CLAUDE_HOOKS {
+        let groups = member(hooks, hook.event, || Value::Array(Vec::new()));
+        let groups = groups.as_array_mut().ok_or_else(|| {
+            CallwakeError::Config(format!(
+                "expected 'hooks.{}' to be a JSON array",
+                hook.event
+            ))
+        })?;
+        if groups.iter().flat_map(hooks_of).any(is_claude_hook) {
+            continue;
+        }
+        let mut group = Map::new();
+        if let Some(matcher) = hook.matcher {
+            group.insert("matcher".to_string(), json!(matcher));
+        }
+        // With `args`, no shell is started for it.
+        let handler = json!({
             "type": "command",
             "command": "callwake",
-            // With `args`, no shell is started for it.
-            "args": ["hook", "--claude"],
-            // Longer than the hook waits for a result.
-            "timeout": 60
-        }]
-    }));
+            "args": hook.args,
+            "timeout": hook.timeout
+        });
+        group.insert("hooks".to_string(), json!([handler]));
+        groups.push(Value::Object(group));
+        is_changed = true;
+    }
+    if !is_changed {
+        return Ok((raw.to_string(), false));
+    }
     Ok((render_json(&root)?, true))
 }
 
@@ -284,21 +329,26 @@ pub fn remove_claude_hook_json(raw: &str) -> Result<(String, bool)> {
     let mut root = parse_json_object(raw)?;
     let mut is_removed = false;
     if let Some(hooks) = root.get_mut("hooks").and_then(Value::as_object_mut) {
-        if let Some(groups) = hooks.get_mut("PostToolUse").and_then(Value::as_array_mut) {
+        for hook in &CLAUDE_HOOKS {
+            let Some(groups) = hooks.get_mut(hook.event).and_then(Value::as_array_mut) else {
+                continue;
+            };
+            let mut is_here = false;
             groups.retain_mut(|group| {
                 if !hooks_of(group).any(is_claude_hook) {
                     return true;
                 }
-                is_removed = true;
+                is_here = true;
                 let handlers = group.get_mut("hooks").and_then(Value::as_array_mut);
                 handlers.is_some_and(|handlers| {
                     handlers.retain(|handler| !is_claude_hook(handler));
                     !handlers.is_empty()
                 })
             });
-            if is_removed && groups.is_empty() {
-                hooks.shift_remove("PostToolUse");
+            if is_here && groups.is_empty() {
+                hooks.shift_remove(hook.event);
             }
+            is_removed |= is_here;
         }
         if is_removed && hooks.is_empty() {
             root.shift_remove("hooks");
@@ -443,7 +493,16 @@ timeout = 30
         ]
       }
     ],
-    "Stop": []
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "notify done"
+          }
+        ]
+      }
+    ]
   }
 }
 "#;
@@ -455,6 +514,12 @@ timeout = 30
             let own = groups.last().unwrap();
             assert_eq!(own["matcher"], "Edit|Write");
             assert_eq!(own["hooks"][0]["args"], json!(["hook", "--claude"]));
+            for event in ["Stop", "UserPromptSubmit"] {
+                let groups = settings["hooks"][event].as_array().unwrap();
+                let own = groups.last().unwrap();
+                assert_eq!(own.get("matcher"), None);
+                assert_eq!(own["hooks"][0]["command"], "callwake");
+            }
             let again = upsert_claude_hook_json(&installed).unwrap();
             assert_eq!(again, (installed.clone(), false));
 
@@ -468,14 +533,19 @@ timeout = 30
     #[test]
     fn claude_hooks_of_the_user_are_told_apart() {
         // Written by hand, next to another one in the same group.
-        let raw = json!({ "hooks": { "PostToolUse": [{
-            "matcher": "Edit",
-            "hooks": [
-                { "type": "command", "command": "/opt/callwake hook --max-wait 5 --claude" },
-                { "type": "command", "command": "callwake hook --file a.ts" }
-            ]
-        }] } })
-        .to_string();
+        let own =
+            json!({ "type": "command", "command": "/opt/callwake hook --max-wait 5 --claude" });
+        let other = json!({ "type": "command", "command": "callwake hook --file a.ts" });
+        let mut settings = json!({ "hooks": {
+            "PostToolUse": [{ "matcher": "Edit", "hooks": [own, other] }]
+        } });
+        // What an earlier version has set up is kept, and the rest is added.
+        let (raw, is_changed) = upsert_claude_hook_json(&settings.to_string()).unwrap();
+        assert!(is_changed);
+        let updated: Value = serde_json::from_str(&raw).unwrap();
+        let edit = &updated["hooks"]["PostToolUse"];
+        assert_eq!(*edit, settings["hooks"]["PostToolUse"].take());
+        assert_eq!(updated["hooks"]["Stop"][0]["hooks"][0]["timeout"], 120);
         assert_eq!(upsert_claude_hook_json(&raw).unwrap(), (raw.clone(), false));
         let (removed, is_changed) = remove_claude_hook_json(&raw).unwrap();
         assert!(is_changed);
@@ -484,6 +554,7 @@ timeout = 30
         let left = left.unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0]["command"], "callwake hook --file a.ts");
+        assert_eq!(removed["hooks"].as_object().unwrap().len(), 1);
 
         for wrong in [r#"{"hooks":[]}"#, r#"{"hooks":{"PostToolUse":{}}}"#, "[]"] {
             assert!(upsert_claude_hook_json(wrong).is_err(), "{wrong}");

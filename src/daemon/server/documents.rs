@@ -104,6 +104,7 @@ impl DaemonState {
                 version,
                 text,
             } => {
+                client.tell_header_language(&canonical_file).await?;
                 client.did_open(uri, language_id, *version, text).await?;
                 uri.clone()
             }
@@ -112,9 +113,10 @@ impl DaemonState {
                 version,
                 replaced_end,
                 text,
+                is_same,
             } => {
                 client
-                    .did_change(uri, *version, *replaced_end, text)
+                    .did_change(uri, *version, *replaced_end, text, *is_same)
                     .await?;
                 uri.clone()
             }

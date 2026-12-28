@@ -8,6 +8,7 @@ use crate::daemon::root::Language;
 use crate::error::{CallwakeError, Result};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsSummary, MAX_DIAGNOSTICS_CAP};
 use crate::lsp::verdict::{CheckScope, CheckStatus, ScopeKind, Verdict};
+use crate::tools::dependents::find_dependents;
 use crate::tools::sources::{collect_source_files, plan_check, CheckUnit, SkippedFiles};
 use crate::tools::{confine_to_workspace_of, format_path_display, format_uri_display, ToolBackend};
 
@@ -34,12 +35,52 @@ pub struct CheckTarget {
     pub skipped: SkippedFiles,
     /// The directory is too large to look at all of its files.
     pub truncated: bool,
+    /// Time after which no further files are checked.
+    pub time_limit: Duration,
+    /// Most diagnostics in the result. Of every single file, there are never more than
+    /// [`MAX_DIAGNOSTICS_CAP`].
+    pub max_diagnostics: usize,
 }
 
 impl CheckTarget {
     /// Returns a file that belongs to the target.
     pub fn representative(&self) -> &Path {
         self.units.first().map_or(&self.path, CheckUnit::file)
+    }
+
+    /// Adds the files that directly or indirectly depend on those of the target.
+    pub fn with_dependents(self) -> Self {
+        let units = self.units.iter();
+        let files = units.flat_map(|unit| unit.files.iter().cloned()).collect();
+        match Self::of_changes(self.workspace_root.clone(), files) {
+            Some(target) => Self {
+                truncated: self.truncated || target.truncated,
+                path: self.path,
+                skipped: self.skipped,
+                ..target
+            },
+            None => self,
+        }
+    }
+
+    /// Returns the target of all `changed` files in the workspace and those that depend on them.
+    /// Changed files may be gone. Returns `None` if there is nothing left to check.
+    pub fn of_changes(workspace_root: PathBuf, changed: Vec<PathBuf>) -> Option<Self> {
+        let found = find_dependents(&workspace_root, &changed);
+        let mut files = changed;
+        files.retain(|file| file.is_file());
+        files.extend(found.files.into_iter().filter(|file| file.is_file()));
+        let path = files.first()?.clone();
+        Some(Self {
+            path,
+            workspace_root,
+            kind: ScopeKind::Dependents,
+            units: plan_check(&files),
+            skipped: SkippedFiles::default(),
+            truncated: found.truncated,
+            time_limit: DIRECTORY_LIMIT,
+            max_diagnostics: MAX_DIAGNOSTICS_CAP,
+        })
     }
 
     fn scope(&self, files_checked: usize) -> CheckScope {
@@ -82,6 +123,8 @@ pub fn resolve_check_target_from(dir: &Path, raw: &Path) -> Result<CheckTarget> 
             units: vec![unit],
             skipped: SkippedFiles::default(),
             truncated: false,
+            time_limit: DIRECTORY_LIMIT,
+            max_diagnostics: MAX_DIAGNOSTICS_CAP,
         });
     }
 
@@ -104,6 +147,8 @@ pub fn resolve_check_target_from(dir: &Path, raw: &Path) -> Result<CheckTarget> 
             units: plan_check(&found.files),
             skipped: found.skipped,
             truncated: found.truncated,
+            time_limit: DIRECTORY_LIMIT,
+            max_diagnostics: MAX_DIAGNOSTICS_CAP,
         });
     }
 
@@ -152,7 +197,9 @@ async fn check_unit(
         "workspace_wide": unit.whole_project
     });
     if unit.whole_project {
-        params["directory"] = json!(target.path.display().to_string());
+        if target.kind == ScopeKind::Directory {
+            params["directory"] = json!(target.path.display().to_string());
+        }
         let files = unit.files.iter().map(|file| file.display().to_string());
         params["files"] = files.collect();
     }
@@ -162,12 +209,12 @@ async fn check_unit(
     Ok(summary)
 }
 
-/// Checks all files of a directory and merges the results.
+/// Checks all files of a target and merges the results.
 async fn check_directory(
     backend: &ToolBackend,
     target: &CheckTarget,
 ) -> Result<DiagnosticsSummary> {
-    let deadline = Instant::now() + DIRECTORY_LIMIT;
+    let deadline = Instant::now() + target.time_limit;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let merged = std::sync::Mutex::new(Merged::default());
     let work = |limit: usize| {
@@ -254,6 +301,11 @@ impl Merged {
 
     fn finish(self, target: &CheckTarget) -> Result<DiagnosticsSummary> {
         let mut summary = self.summary;
+        // There is no smaller part to ask for if the files are those that depend on another one.
+        let (base, advice) = match target.kind {
+            ScopeKind::Directory => (&target.path, ", check subdirectories"),
+            ScopeKind::File | ScopeKind::Dependents => (&target.workspace_root, ""),
+        };
         let nothing_checked = self.files_complete == 0 && self.incomplete.is_none();
         let mut verdict = match (self.failed, self.incomplete) {
             (Some((err, _)), _) if nothing_checked => return Err(err),
@@ -263,7 +315,7 @@ impl Merged {
                 err.user_message()
             )),
             (None, Some((file, reason, status, files))) => {
-                let file = format_path_display(&file, Some(&target.path));
+                let file = format_path_display(&file, Some(base));
                 let status = match status {
                     // Something else was checked.
                     CheckStatus::Unavailable if self.files_complete > 0 => CheckStatus::Partial,
@@ -278,11 +330,11 @@ impl Merged {
                 }
             }
             (None, None) if self.answered < target.units.len() => {
-                Verdict::partial("the time limit for one call was reached, check subdirectories")
+                Verdict::partial(format!("the time limit for one call was reached{advice}"))
             }
-            (None, None) if target.truncated => {
-                Verdict::partial("the directory has too many files or cannot be read completely, check subdirectories")
-            }
+            (None, None) if target.truncated => Verdict::partial(format!(
+                "the directory has too many files or cannot be read completely{advice}"
+            )),
             (None, None) => Verdict::complete(),
         };
         if let Some(skipped) = target.skipped.describe() {
@@ -298,7 +350,7 @@ impl Merged {
             (a.severity, &a.uri, a.range, &a.message)
                 .cmp(&(b.severity, &b.uri, b.range, &b.message))
         });
-        summary.diagnostics.truncate(MAX_DIAGNOSTICS_CAP);
+        summary.diagnostics.truncate(target.max_diagnostics);
         summary.truncated_count = summary
             .total_count
             .saturating_sub(summary.diagnostics.len());
@@ -335,7 +387,7 @@ pub fn failed_check(path: Option<&Path>, err: &CallwakeError) -> DiagnosticsSumm
     summary
 }
 
-fn describe_files(count: usize) -> String {
+pub(crate) fn describe_files(count: usize) -> String {
     let noun = if count == 1 { "file" } else { "files" };
     format!("{count} {noun}")
 }
@@ -398,6 +450,11 @@ pub(crate) fn describe_scope(scope: &CheckScope, cwd: Option<&Path>) -> String {
             let (checked, total) = (scope.files_checked, scope.files_total);
             format!("{checked} of {} in {path}", describe_files(total))
         }
+        ScopeKind::Dependents => {
+            let (checked, total) = (scope.files_checked, scope.files_total);
+            let files = describe_files(total);
+            format!("{checked} of {files}, which are {path} and all that depend on it")
+        }
     }
 }
 
@@ -432,7 +489,7 @@ pub(crate) fn describe_errors_elsewhere(
     ))
 }
 
-fn format_diagnostic_line(diag: &DiagnosticItem, cwd: Option<&Path>) -> String {
+pub(crate) fn format_diagnostic_line(diag: &DiagnosticItem, cwd: Option<&Path>) -> String {
     let loc = format_uri_display(&diag.uri, cwd);
     let line = diag.range.start.line + 1;
     let col = diag.range.start.character + 1;
@@ -495,6 +552,8 @@ mod tests {
             units,
             skipped: SkippedFiles::default(),
             truncated: false,
+            time_limit: DIRECTORY_LIMIT,
+            max_diagnostics: MAX_DIAGNOSTICS_CAP,
         }
     }
 

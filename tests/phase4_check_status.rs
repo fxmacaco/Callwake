@@ -5,6 +5,7 @@
 
 mod support;
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{ExitCode, Output, Stdio};
@@ -114,6 +115,42 @@ const TESTS: &[(&str, fn())] = &[
     (
         "claude_hook_only_speaks_about_files_it_can_check",
         claude_hook_only_speaks_about_files_it_can_check,
+    ),
+    (
+        "claude_does_not_finish_with_errors_in_files_that_depend_on_its_edits",
+        claude_does_not_finish_with_errors_in_files_that_depend_on_its_edits,
+    ),
+    (
+        "claude_is_held_back_for_files_written_by_commands_too",
+        claude_is_held_back_for_files_written_by_commands_too,
+    ),
+    (
+        "rename_changes_all_files_and_nothing_else",
+        rename_changes_all_files_and_nothing_else,
+    ),
+    (
+        "rename_that_breaks_something_is_undone",
+        rename_that_breaks_something_is_undone,
+    ),
+    (
+        "affected_tests_are_named_and_only_run_in_trusted_projects",
+        affected_tests_are_named_and_only_run_in_trusted_projects,
+    ),
+    (
+        "claude_is_told_once_that_files_cannot_be_checked",
+        claude_is_told_once_that_files_cannot_be_checked,
+    ),
+    (
+        "setup_changes_nothing_without_consent",
+        setup_changes_nothing_without_consent,
+    ),
+    (
+        "trust_is_only_given_when_named",
+        trust_is_only_given_when_named,
+    ),
+    (
+        "dependents_are_checked_on_request",
+        dependents_are_checked_on_request,
     ),
     (
         "claude_hook_also_covers_the_project_of_the_session",
@@ -806,6 +843,250 @@ fn claude_hook_only_speaks_about_files_it_can_check() {
         let error = String::from_utf8_lossy(&hook.stderr).into_owned();
         assert!(error.contains(expected), "{error}");
     }
+}
+
+/// Runs the hook for an event without a tool, and returns its answer, if any.
+#[track_caller]
+fn answer_to(cli: &Cli, workspace: &Workspace, name: &str, is_active: bool) -> Option<Value> {
+    let event = json!({
+        "session_id": "s",
+        "hook_event_name": name,
+        "cwd": workspace.root(),
+        "stop_hook_active": is_active,
+    });
+    let hook = run_claude_hook(cli.command(&["hook", "--claude"]), &event.to_string());
+    assert_eq!(hook.status.code(), Some(0), "{hook:?}");
+    assert!(hook.stderr.is_empty(), "{hook:?}");
+    (!hook.stdout.is_empty()).then(|| serde_json::from_slice(&hook.stdout).expect("JSON answer"))
+}
+
+fn claude_does_not_finish_with_errors_in_files_that_depend_on_its_edits() {
+    let workspace = Workspace::new("analyzes-text");
+    let lib = workspace.write("lib.ts", "export const a = 1;\n");
+    workspace.write(
+        "main.ts",
+        "import { a } from './lib';\nexport const broken = a;\n",
+    );
+    workspace.write("other.ts", "export const broken = 1;\n");
+    let cli = Cli::new(&workspace);
+    let stop = |is_active| answer_to(&cli, &workspace, "Stop", is_active);
+    assert_eq!(answer_to(&cli, &workspace, "UserPromptSubmit", false), None);
+    assert_eq!(stop(false), None);
+    assert_eq!(workspace.count("initialize"), 0);
+
+    let edit = |file: &Path| run_claude_hook(cli.command(&["hook", "--claude"]), &edit_of(file));
+    let context = context_of(&edit(&lib));
+    assert!(context.contains("no errors in lib.ts"), "{context}");
+    let answer = stop(false).expect("an answer");
+    assert_eq!(answer["decision"], "block", "{answer}");
+    let reason = answer["reason"].as_str().expect("reason");
+    let expected = "[callwake] Not finished yet: 1 error in files that you changed or that depend \
+                    on them.\nmain.ts\n  L1:1 main.ts is broken\n";
+    assert!(reason.starts_with(expected), "{reason}");
+    assert!(!reason.contains("other.ts"), "{reason}");
+
+    // Another edit does not help.
+    context_of(&edit(&lib));
+    assert_eq!(stop(true).expect("an answer")["decision"], "block");
+    // It leaves the error as it is, which the user gets to know once.
+    let answer = stop(true).expect("an answer");
+    assert_eq!(answer.get("decision"), None, "{answer}");
+    let message = answer["systemMessage"].as_str().expect("message");
+    assert!(message.contains("finished with 1 error"), "{message}");
+    context_of(&edit(&lib));
+    assert_eq!(stop(false), None);
+
+    // Fixed and broken again.
+    workspace.write("main.ts", "import { a } from './lib';\n");
+    context_of(&edit(&lib));
+    assert_eq!(stop(false), None);
+    let main = workspace.write("main.ts", "export const broken = 2;\n");
+    context_of(&edit(&main));
+    assert_eq!(stop(false).expect("an answer")["decision"], "block");
+}
+
+fn claude_is_held_back_for_files_written_by_commands_too() {
+    let workspace = Workspace::new("analyzes-text");
+    workspace.write("old.ts", "export const broken = 1;\n");
+    let cli = Cli::new(&workspace);
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(answer_to(&cli, &workspace, "UserPromptSubmit", false), None);
+    workspace.write("new.ts", "export const broken = 1;\n");
+    let answer = answer_to(&cli, &workspace, "Stop", false).expect("an answer");
+    let reason = answer["reason"].as_str().expect("reason");
+    assert!(reason.contains("\nnew.ts\n"), "{reason}");
+    assert!(!reason.contains("old.ts"), "{reason}");
+    workspace.write("new.ts", "export const fixed = 1;\n");
+    assert_eq!(answer_to(&cli, &workspace, "Stop", true), None);
+}
+
+fn rename_changes_all_files_and_nothing_else() {
+    let workspace = Workspace::new("analyzes-text");
+    let lib = workspace.write("lib.ts", "export const price = 1;\r\n");
+    let main_text = "import { price } from './lib';\nconst a = price;\nexport const broken = a;\n";
+    let main = workspace.write("main.ts", main_text);
+    workspace.write("other.ts", "// unknown: the price\nexport {};\n");
+    let cli = Cli::new(&workspace);
+    let read = |path: &Path| fs::read_to_string(path).expect("read file");
+
+    let plan = cli.run(&["rename", "lib.ts", "price", "cost", "--dry-run"]);
+    assert_eq!(plan.status.code(), Some(0), "{plan:?}");
+    let text = stdout(&plan);
+    assert!(
+        text.starts_with("Would rename price -> cost: 3 places in 2 files."),
+        "{text}"
+    );
+    assert_eq!(read(&main), main_text);
+
+    let rename = cli.run(&["rename", "lib.ts", "price", "cost"]);
+    assert_eq!(rename.status.code(), Some(0), "{rename:?}");
+    let text = stdout(&rename);
+    let expected = "Renamed price -> cost: 3 places in 2 files.\n  lib.ts (1)\n  main.ts (2)\n\
+                    Still in comments or strings: other.ts:1\n\
+                    [status: complete | no new errors in 2 files: ";
+    // The error in `main.ts` was there before.
+    assert!(text.starts_with(expected), "{text}");
+    assert_eq!(read(&lib), "export const cost = 1;\r\n");
+    assert_eq!(read(&main), main_text.replace("price", "cost"));
+
+    for (symbol, new_name, expected) in [
+        ("cost", "two words", "is not a name"),
+        ("cost", "cost", "already has this name"),
+        ("nowhere", "cost", "not found"),
+    ] {
+        let rename = cli.run(&["rename", "lib.ts", symbol, new_name]);
+        assert_eq!(rename.status.code(), Some(1), "{rename:?}");
+        let error = String::from_utf8_lossy(&rename.stderr).into_owned();
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+fn rename_that_breaks_something_is_undone() {
+    let workspace = Workspace::new("analyzes-text");
+    let lib = workspace.write("lib.ts", "export const price = 1;\n");
+    let main = workspace.write("main.ts", "import { price } from './lib';\n");
+    let cli = Cli::new(&workspace);
+    let rename = cli.run(&["rename", "lib.ts", "price", "broken"]);
+    assert_eq!(rename.status.code(), Some(1), "{rename:?}");
+    let text = stdout(&rename);
+    let expected = "Not renamed: price -> broken would have led to 2 new errors";
+    assert!(text.starts_with(expected), "{text}");
+    assert!(text.contains("main.ts is broken"), "{text}");
+    assert!(text.trim_end().ends_with("[status: undone]"), "{text}");
+    let read = |path: &Path| fs::read_to_string(path).expect("read file");
+    assert_eq!(read(&lib), "export const price = 1;\n");
+    assert_eq!(read(&main), "import { price } from './lib';\n");
+}
+
+fn affected_tests_are_named_and_only_run_in_trusted_projects() {
+    let workspace = Workspace::cargo();
+    let cli = Cli::new(&workspace);
+    let named = stdout(&cli.run(&["tests", "base/src/lib.rs"]));
+    assert!(
+        named.starts_with("Run: cargo test -p base -p demo\n[status: not run"),
+        "{named}"
+    );
+    let tests = cli.run(&["tests", "base/src/lib.rs", "--run"]);
+    assert_eq!(tests.status.code(), Some(3), "{tests:?}");
+    assert!(stdout(&tests).contains("trusted_workspaces"), "{tests:?}");
+}
+
+/// The server for Java runs the build of a project, so it is the same for every file of it.
+fn claude_is_told_once_that_files_cannot_be_checked() {
+    let workspace = Workspace::new("analyzes-text");
+    let cli = Cli::new(&workspace);
+    let edit = |name: &str| {
+        let file = workspace.write(name, "class A {}\n");
+        let mut hook = cli.command(&["hook", "--claude"]);
+        // Finds no server, whatever is installed on this system.
+        hook.env("PATH", "")
+            .env("CALLWAKE_TOOLS_DIR", cli.home.path());
+        run_claude_hook(hook, &edit_of(&file))
+    };
+    let first = context_of(&edit("A.java"));
+    assert!(first.starts_with("[callwake] unavailable: "), "{first}");
+    let second = edit("B.java");
+    assert_eq!(second.status.code(), Some(0), "{second:?}");
+    assert!(second.stdout.is_empty(), "{second:?}");
+}
+
+fn setup_changes_nothing_without_consent() {
+    let workspace = Workspace::new("echo");
+    workspace.write("app/A.java", "class A {}\n");
+    workspace.write("app/pom.xml", "<project/>\n");
+    let cli = Cli::new(&workspace);
+    let home = cli.home.path().join("clients");
+    fs::create_dir_all(home.join(".claude")).expect("create home");
+    let tools = cli.home.path().join("tools");
+    let run = |args: &[&str]| {
+        let mut setup = cli.command(&["setup", "--home"]);
+        setup.arg(&home).args(args);
+        setup.env("PATH", "").env("CALLWAKE_TOOLS_DIR", &tools);
+        let output = setup.output().expect("run setup");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        stdout(&output)
+    };
+    // The tests have no terminal to ask in.
+    for args in [["--dry-run"].as_slice(), &["--dry-run", "--yes"], &[]] {
+        let text = run(args);
+        assert!(text.contains("download jdtls "), "{text}");
+        assert!(text.contains("https://download.eclipse.org/"), "{text}");
+        assert!(text.contains("settings.json"), "{text}");
+        assert!(text.contains("Nothing was changed"), "{text}");
+        assert!(!tools.exists());
+        let entries = fs::read_dir(home.join(".claude")).expect("read home");
+        assert_eq!(entries.count(), 0);
+        assert!(!home.join(".claude.json").exists());
+    }
+    let text = run(&["--no-clients", "--dry-run"]);
+    assert!(!text.contains("settings.json"), "{text}");
+}
+
+fn trust_is_only_given_when_named() {
+    let workspace = Workspace::new("echo");
+    workspace.write("A.java", "class A {}\n");
+    let cli = Cli::new(&workspace);
+    // Looks like the installed server, so that there is nothing to download.
+    let tools = cli.home.path().join("tools");
+    let bin = tools.join("jdtls").join("bin");
+    fs::create_dir_all(&bin).expect("create tools");
+    for name in ["jdtls", "jdtls.bat"] {
+        fs::write(bin.join(name), "").expect("write server");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::Permissions::from_mode(0o755);
+            fs::set_permissions(bin.join(name), mode).expect("make executable");
+        }
+    }
+    let run = |args: &[&str]| {
+        let mut setup = cli.command(&["setup", "--no-clients"]);
+        setup.args(args).env("CALLWAKE_TOOLS_DIR", &tools);
+        stdout(&setup.output().expect("run setup"))
+    };
+    let text = run(&["--yes"]);
+    assert!(text.contains("is not in trusted_workspaces"), "{text}");
+    let text = run(&["--trust"]);
+    assert!(text.contains("to trusted_workspaces in "), "{text}");
+    assert!(text.contains("jdtls -> "), "{text}");
+}
+
+fn dependents_are_checked_on_request() {
+    let workspace = Workspace::new("analyzes-text");
+    workspace.write("lib.ts", "export const a = 1;\n");
+    workspace.write("main.ts", "import './lib';\nexport const broken = 1;\n");
+    workspace.write("other.ts", "export const broken = 1;\n");
+    let cli = Cli::new(&workspace);
+    let alone = stdout(&cli.run(&["check", "lib.ts"]));
+    assert!(alone.contains("No diagnostics."), "{alone}");
+    let check = cli.run(&["check", "lib.ts", "--dependents"]);
+    assert_eq!(check.status.code(), Some(0), "{check:?}");
+    let text = stdout(&check);
+    assert!(text.contains("main.ts is broken"), "{text}");
+    assert!(!text.contains("other.ts"), "{text}");
+    let scope =
+        "[status: complete | scope: 2 of 2 files, which are lib.ts and all that depend on it]";
+    assert!(text.trim_end().ends_with(scope), "{text}");
 }
 
 /// Claude Code runs hooks in the directory that the session has moved to, while files elsewhere in

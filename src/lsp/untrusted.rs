@@ -14,6 +14,7 @@ use crate::daemon::trust::{
     is_native_typescript, ProjectTypeScript, WithheldTools, WorkspaceTrust,
 };
 use crate::error::{CallwakeError, Result};
+use crate::lsp::clangd;
 use crate::lsp::client::default_initialization_options;
 use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix};
 
@@ -68,7 +69,8 @@ pub fn initialization_options(server: &ResolvedServer, language: Language) -> Re
                 options["python"]["pythonPath"] = json!(python_path(server));
             }
         }
-        Language::Rust | Language::Go => {}
+        Language::C | Language::Cpp => return Ok(clangd::initialization_options(server)),
+        Language::Rust | Language::Go | Language::Java => {}
     }
     Ok(options)
 }

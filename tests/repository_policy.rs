@@ -78,7 +78,7 @@ fn no_network_library_is_a_dependency() {
 
 /// Without a library, only these ways remain to get to the network.
 #[test]
-fn only_update_and_dashboard_use_the_network() {
+fn only_update_setup_and_dashboard_use_the_network() {
     for (word, allowed) in [
         ("\"curl\"", "src/update.rs"),
         ("TcpListener", "src/ui/mod.rs"),
@@ -95,6 +95,17 @@ fn only_update_and_dashboard_use_the_network() {
             let used = read(&file).contains(word);
             assert_eq!(used, used && file == allowed, "{file} uses {word}");
         }
+    }
+    for file in files("src", "rs") {
+        let used = read(&file).contains("curl_command(");
+        let allowed = ["src/update.rs", "src/setup.rs"].contains(&file.as_str());
+        assert!(!used || allowed, "{file} downloads something");
+    }
+    // Nobody else starts an installation, not even the message that a server is missing.
+    for file in files("src", "rs") {
+        let used = read(&file).contains("run_setup(");
+        let allowed = ["src/setup.rs", "src/cli.rs"].contains(&file.as_str());
+        assert!(!used || allowed, "{file} installs something");
     }
     // The passive check is part of `doctor` and `ui`, which the user calls by name.
     for file in files("src", "rs") {

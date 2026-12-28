@@ -38,7 +38,7 @@ const BINARY_NAME: &str = if cfg!(windows) {
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 const PASSIVE_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
-const EXTRACT_TIMEOUT: Duration = Duration::from_secs(60);
+const EXTRACT_TIMEOUT: Duration = Duration::from_secs(180);
 const CHECK_INTERVAL_SECS: u64 = 86_400;
 
 fn update_error(message: impl Into<String>) -> CallwakeError {
@@ -112,7 +112,7 @@ async fn install_release(tag: &str) -> Result<()> {
 }
 
 /// Stops a running daemon and waits briefly for it to release its IPC endpoint.
-async fn stop_daemon_and_wait() {
+pub(crate) async fn stop_daemon_and_wait() {
     if !matches!(stop_daemon_if_running().await, Ok(true)) {
         return;
     }
@@ -292,7 +292,7 @@ async fn download(tag: &str, asset: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-fn curl_command(limit: Duration) -> Command {
+pub(crate) fn curl_command(limit: Duration) -> Command {
     let mut cmd = Command::new(system_tool("curl"));
     cmd.args(["-fsSL", "--proto", "=https", "--proto-redir", "=https"])
         .args(["--connect-timeout", &limit.as_secs().min(10).to_string()])
@@ -316,7 +316,7 @@ fn system_tool(name: &str) -> PathBuf {
 
 /// Runs a helper program without a console window, killing it if `limit` passes
 /// or the caller is cancelled. Returns its stdout.
-async fn run_tool(
+pub(crate) async fn run_tool(
     mut cmd: Command,
     name: &str,
     limit: Duration,
@@ -356,7 +356,7 @@ fn expected_checksum(sums: &str, asset: &str) -> Option<String> {
     })
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(data) {
@@ -378,7 +378,20 @@ fn verify_checksum(data: &[u8], sums: &str, asset: &str) -> Result<String> {
     Ok(actual)
 }
 
-async fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
+/// Extracts `archive` to `dest` with what comes with the system.
+pub(crate) async fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
+    let is_zip = archive
+        .extension()
+        .is_some_and(|extension| extension == "zip");
+    if is_zip && cfg!(target_os = "linux") {
+        // That `tar` knows nothing about these.
+        let mut cmd = Command::new("unzip");
+        cmd.arg("-q").arg(archive).arg("-d").arg(dest);
+        let result = run_tool(cmd, "unzip", EXTRACT_TIMEOUT).await;
+        return result
+            .map(|_| ())
+            .map_err(|err| update_error(format!("could not extract the archive ({err})")));
+    }
     let mut cmd = Command::new(system_tool("tar"));
     cmd.arg(if cfg!(windows) { "-xf" } else { "-xzf" })
         .arg(archive)
@@ -402,7 +415,7 @@ async fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     }
     result
         .map(|_| ())
-        .map_err(|err| update_error(format!("could not extract the release archive ({err})")))
+        .map_err(|err| update_error(format!("could not extract the archive ({err})")))
 }
 
 /// Finds a regular file called `name` in `dir` or its subdirectories, ignoring symlinks.
@@ -424,14 +437,18 @@ fn find_binary(dir: &Path, name: &str) -> Option<PathBuf> {
 }
 
 /// Private temporary directory, removed with its contents on drop.
-struct TempWorkspace(PathBuf);
+pub(crate) struct TempWorkspace(PathBuf);
 
 impl TempWorkspace {
     fn create() -> Result<Self> {
+        Self::create_in(&env::temp_dir())
+    }
+
+    pub(crate) fn create_in(parent: &Path) -> Result<Self> {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let path = env::temp_dir().join(format!("callwake-update-{}-{nanos}", std::process::id()));
+        let path = parent.join(format!("callwake-update-{}-{nanos}", std::process::id()));
 
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
@@ -442,7 +459,7 @@ impl TempWorkspace {
         Ok(Self(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }

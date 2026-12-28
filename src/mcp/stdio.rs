@@ -10,9 +10,10 @@ use tokio::task::{spawn_blocking, AbortHandle, Id, JoinSet};
 use tokio::time::{interval, timeout, MissedTickBehavior};
 
 use crate::daemon::logger::{default_log_dir, FileLogger};
-use crate::error::Result;
+use crate::error::{CallwakeError, Result};
 use crate::lsp::verdict::CheckStatus;
 use crate::stats::{detect_client, record_for_client};
+use crate::tools::affected::{execute_tests, format_tests_text};
 use crate::tools::check::{
     execute_check_on, failed_check, format_check_text, resolve_check_target,
 };
@@ -20,6 +21,7 @@ use crate::tools::context::{execute_context, format_context_text};
 use crate::tools::impact::{execute_impact, format_impact_text, ImpactOptions};
 use crate::tools::outline::{execute_outline, format_outline_text};
 use crate::tools::path_filter::split_patterns;
+use crate::tools::rename::{execute_rename, format_rename_text, RenameOutcome};
 use crate::tools::ToolBackend;
 
 /// MCP protocol version of clients that do not name one in `initialize`.
@@ -49,14 +51,15 @@ const TOOLS_TTL: Duration = Duration::from_secs(60 * 60);
 /// loaded on demand. Like the schema, every client pays for it.
 const INSTRUCTIONS: &str =
     "Answers from warm language servers for TypeScript, JavaScript, Python, \
-    Rust and Go. Use check after editing code, impact before changing a symbol, context for a type \
-    or definition, and outline before reading a large file.";
+    Rust, Go, Java, C and C++. Use check after editing code, impact before changing a symbol, \
+    rename to rename one everywhere, tests to run only those that a change can break, context for a \
+    type or definition, and outline before reading a large file.";
 
-/// Hard character cap on the serialized 4-tool MCP `tools/list` schema payload.
-pub const MAX_MCP_SCHEMA_CHARS: usize = 1_600;
+/// Hard character cap on the serialized 6-tool MCP `tools/list` schema payload.
+pub const MAX_MCP_SCHEMA_CHARS: usize = 2_600;
 
-/// Hard estimated token cap on the serialized 4-tool MCP `tools/list` schema payload.
-pub const MAX_MCP_SCHEMA_TOKENS: usize = 400;
+/// Hard estimated token cap on the serialized 6-tool MCP `tools/list` schema payload.
+pub const MAX_MCP_SCHEMA_TOKENS: usize = 650;
 
 /// Tool calls that run at the same time.
 const MAX_CONCURRENT_CALLS: usize = 16;
@@ -69,7 +72,7 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(120);
 /// up on a call after a minute without any.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Exact metrics of the serialized 4-tool MCP `tools/list` schema.
+/// Exact metrics of the serialized 6-tool MCP `tools/list` schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpSchemaStats {
     pub tool_count: usize,
@@ -77,10 +80,10 @@ pub struct McpSchemaStats {
     pub estimated_tokens: usize,
 }
 
-/// Returns the canonical 4-tool MCP `tools/list` payload.
+/// Returns the canonical 6-tool MCP `tools/list` payload.
 ///
-/// Every agent pays for this text on each request, so it is kept ultra-lean (`<1,600` chars /
-/// `<400` tokens) and spends its words on when a tool beats text search or a shell build.
+/// Every agent pays for this text on each request, so it is kept lean (`<2,600` chars /
+/// `<650` tokens) and spends its words on when a tool beats text search or a shell build.
 pub fn mcp_tools_list_result() -> Value {
     let string = json!({ "type": "string" });
     let integer = json!({ "type": "integer" });
@@ -95,7 +98,8 @@ pub fn mcp_tools_list_result() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "File or dir (default: cwd)" }
+                        "path": { "type": "string", "description": "File or dir (default: cwd)" },
+                        "dependents": { "type": "boolean", "description": "Also check all files that import it, directly or not. Use after changing what other files use" }
                     }
                 }
             },
@@ -116,6 +120,33 @@ pub fn mcp_tools_list_result() -> Value {
                         "offset": integer
                     },
                     "required": ["file", "symbol"]
+                }
+            },
+            {
+                "name": "rename",
+                "description": "Rename a symbol in the whole project. Checks all affected files afterwards and undoes everything if there are new errors. Use instead of editing each place.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file": string,
+                        "symbol": string,
+                        "new_name": string,
+                        "line_hint": integer,
+                        "dry_run": { "type": "boolean" }
+                    },
+                    "required": ["file", "symbol", "new_name"]
+                }
+            },
+            {
+                "name": "tests",
+                "description": "Tests that depend on changed files, with the command to run only those. With run, runs them and returns just the failures.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "files": { "type": "array", "items": string },
+                        "run": { "type": "boolean", "description": "Only in trusted projects" }
+                    },
+                    "required": ["files"]
                 }
             },
             {
@@ -595,12 +626,24 @@ fn unknown_method(req_id: Value, method: &str, logger: &FileLogger) -> Value {
 enum ToolCall {
     Check {
         path: Option<PathBuf>,
+        dependents: bool,
     },
     Impact {
         file: PathBuf,
         symbol: String,
         line_hint: Option<u32>,
         options: ImpactOptions,
+    },
+    Rename {
+        file: PathBuf,
+        symbol: String,
+        new_name: String,
+        line_hint: Option<u32>,
+        dry_run: bool,
+    },
+    Tests {
+        files: Vec<PathBuf>,
+        run: bool,
     },
     Context {
         file: PathBuf,
@@ -626,12 +669,24 @@ impl ToolCall {
                     .string("path")?
                     .filter(|path| !path.is_empty())
                     .map(PathBuf::from),
+                dependents: args.boolean("dependents")?.unwrap_or(false),
             },
             "impact" => Self::Impact {
                 file: file()?,
                 symbol: args.required("symbol")?,
                 line_hint: args.integer("line_hint")?,
                 options: impact_options(&args)?,
+            },
+            "rename" => Self::Rename {
+                file: file()?,
+                symbol: args.required("symbol")?,
+                new_name: args.required("new_name")?,
+                line_hint: args.integer("line_hint")?,
+                dry_run: args.boolean("dry_run")?.unwrap_or(false),
+            },
+            "tests" => Self::Tests {
+                files: args.paths("files")?,
+                run: args.boolean("run")?.unwrap_or(false),
             },
             "context" => Self::Context {
                 file: file()?,
@@ -647,6 +702,8 @@ impl ToolCall {
         match self {
             Self::Check { .. } => "check",
             Self::Impact { .. } => "impact",
+            Self::Rename { .. } => "rename",
+            Self::Tests { .. } => "tests",
             Self::Context { .. } => "context",
             Self::Outline { .. } => "outline",
         }
@@ -656,7 +713,9 @@ impl ToolCall {
     /// nothing to report.
     async fn run(self, backend: &ToolBackend) -> Result<(String, Option<PathBuf>)> {
         let (text, file) = match self {
-            Self::Check { path } => return Self::run_check(path, backend).await,
+            Self::Check { path, dependents } => {
+                return Self::run_check(path, dependents, backend).await
+            }
             Self::Impact {
                 file,
                 symbol,
@@ -665,6 +724,25 @@ impl ToolCall {
             } => {
                 let summary = execute_impact(backend, &file, &symbol, line_hint, &options).await?;
                 (format_impact_text(&summary), file)
+            }
+            Self::Rename {
+                file,
+                symbol,
+                new_name,
+                line_hint,
+                dry_run,
+            } => {
+                let rename = execute_rename(backend, &file, &symbol, &new_name, line_hint, dry_run);
+                let summary = Box::pin(rename).await?;
+                let text = format_rename_text(&summary);
+                // Not what was asked for, even though nothing went wrong here.
+                let is_done = summary.outcome != RenameOutcome::Undone;
+                return Ok((text, is_done.then_some(file)));
+            }
+            Self::Tests { files, run } => {
+                let tests = Box::pin(execute_tests(&files, run)).await?;
+                let file = files.into_iter().next().unwrap_or_default();
+                (format_tests_text(&tests, run), file)
             }
             Self::Context {
                 file,
@@ -685,12 +763,21 @@ impl ToolCall {
     /// Runs `check`. Failures have a status like every other result.
     async fn run_check(
         path: Option<PathBuf>,
+        dependents: bool,
         backend: &ToolBackend,
     ) -> Result<(String, Option<PathBuf>)> {
         let requested = path.clone();
         let checked = async {
             // Searches directories, which must not hold up other requests.
-            let target = spawn_blocking(move || resolve_check_target(path.as_deref()))
+            let resolve = move || {
+                let target = resolve_check_target(path.as_deref())?;
+                Ok::<_, CallwakeError>(if dependents {
+                    target.with_dependents()
+                } else {
+                    target
+                })
+            };
+            let target = spawn_blocking(resolve)
                 .await
                 .map_err(std::io::Error::from)??;
             let summary = execute_check_on(backend, &target).await?;
@@ -802,6 +889,19 @@ impl<'a> Arguments<'a> {
         self.read(name, "a boolean", Value::as_bool)
     }
 
+    /// Reads a list of paths. A single one may also be given without a list.
+    fn paths(&self, name: &str) -> ArgumentResult<Vec<PathBuf>> {
+        let paths = self.read(name, "a list of paths", |value| {
+            let path = |value: &Value| Some(PathBuf::from(value.as_str()?));
+            match value.as_array() {
+                Some(list) => list.iter().map(path).collect(),
+                None => path(value).map(|path| vec![path]),
+            }
+        })?;
+        let paths = paths.filter(|paths: &Vec<PathBuf>| !paths.is_empty());
+        paths.ok_or_else(|| format!("Missing required argument '{name}'"))
+    }
+
     fn integer<T: TryFrom<u64>>(&self, name: &str) -> ArgumentResult<Option<T>> {
         self.read(name, "a non-negative integer", |value| {
             let number = value.as_u64().or_else(|| {
@@ -882,9 +982,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_schema_exposes_exact_4_tools_within_token_budget() {
+    fn mcp_schema_exposes_exact_6_tools_within_token_budget() {
         let stats = mcp_tools_schema_stats();
-        assert_eq!(stats.tool_count, 4);
+        assert_eq!(stats.tool_count, 6);
         assert!(
             stats.chars < MAX_MCP_SCHEMA_CHARS,
             "MCP schema too large: {} chars (limit {})",
@@ -905,14 +1005,18 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, vec!["check", "impact", "context", "outline"]);
+        assert_eq!(
+            names,
+            ["check", "impact", "rename", "tests", "context", "outline"]
+        );
         for (index, name) in names.into_iter().enumerate() {
             assert!(INSTRUCTIONS.contains(name), "{name}");
             // Checking Rust code runs its build scripts.
             let reads_only = &payload["tools"][index]["annotations"]["readOnlyHint"];
-            assert_eq!(reads_only == true, name != "check", "{name}");
+            let expected = !["check", "rename", "tests"].contains(&name);
+            assert_eq!(reads_only == true, expected, "{name}");
         }
-        assert!(INSTRUCTIONS.chars().count() <= 300, "{INSTRUCTIONS}");
+        assert!(INSTRUCTIONS.chars().count() <= 400, "{INSTRUCTIONS}");
         assert!(!INSTRUCTIONS.contains("  "), "{INSTRUCTIONS}");
     }
 
@@ -1048,7 +1152,13 @@ mod tests {
                 json!({ "file": "a.py", "symbol": "f", "exclude": ["a", 1] }),
                 "'exclude': expected a string or an array of strings, got an array",
             ),
-            ("rename", json!({}), "Unknown tool: rename"),
+            (
+                "tests",
+                json!({ "files": ["a.py", 1] }),
+                "'files': expected a list of paths",
+            ),
+            ("tests", json!({ "files": [] }), "argument 'files'"),
+            ("delete", json!({}), "Unknown tool: delete"),
         ] {
             let message = parse(name, arguments).unwrap_err();
             assert!(message.contains(problem), "{message}");
@@ -1062,7 +1172,10 @@ mod tests {
         ] {
             assert_eq!(
                 parse("check", arguments),
-                Ok(ToolCall::Check { path: None })
+                Ok(ToolCall::Check {
+                    path: None,
+                    dependents: false
+                })
             );
         }
         let hint = |line: Value| {
@@ -1110,7 +1223,7 @@ mod tests {
         assert_eq!(lines[2]["result"], json!({ "resources": [] }));
         assert_eq!(lines[3]["result"], json!({ "resourceTemplates": [] }));
         assert_eq!(lines[4]["result"], json!({ "prompts": [] }));
-        assert_eq!(lines[5]["result"]["tools"].as_array().unwrap().len(), 4);
+        assert_eq!(lines[5]["result"]["tools"].as_array().unwrap().len(), 6);
     }
 
     fn request(id: u32, method: &str, params: Value) -> String {
@@ -1225,7 +1338,10 @@ mod tests {
             is_stateless: false,
         };
         for (id, token) in [(1, Some(json!("a"))), (2, None), (3, Some(json!(7)))] {
-            let call = ToolCall::Check { path: None };
+            let call = ToolCall::Check {
+                path: None,
+                dependents: false,
+            };
             calls.start(json!(id), call, caller.clone(), token);
         }
         assert_eq!(calls.progress(), Vec::<Value>::new());
