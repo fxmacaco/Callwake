@@ -356,11 +356,20 @@ fn expected_checksum(sums: &str, asset: &str) -> Option<String> {
     })
 }
 
+fn sha256_hex(data: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(data) {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// Verifies `data` against its entry in `sums` and returns the digest.
 fn verify_checksum(data: &[u8], sums: &str, asset: &str) -> Result<String> {
     let expected = expected_checksum(sums, asset)
         .ok_or_else(|| update_error(format!("{CHECKSUMS_FILE} has no checksum for {asset}")))?;
-    let actual = format!("{:x}", Sha256::digest(data));
+    let actual = sha256_hex(data);
     if actual != expected {
         return Err(update_error(format!(
             "SHA-256 mismatch for {asset}: expected {expected}, got {actual}; nothing was changed"
@@ -814,7 +823,8 @@ mod tests {
 
     #[test]
     fn verifies_archives_against_checksum_file() {
-        let good = format!("{:x}", Sha256::digest(b"payload"));
+        // From `printf payload | sha256sum`, so that the formatting is tested as well.
+        let good = "239f59ed55e737c77147cf55ad0c1b030b6d7ee748a7426952f9b852d5a935e5".to_string();
         let other = "0".repeat(64);
         let sums = format!("{other}  {ARCHIVE}.sig\n{good}  {ARCHIVE}\n{other}  other.zip\n");
         assert_eq!(verify_checksum(b"payload", &sums, ARCHIVE).unwrap(), good);

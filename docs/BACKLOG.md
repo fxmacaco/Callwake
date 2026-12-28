@@ -18,7 +18,7 @@ Left out while making the shared daemon solid for 0.8.0:
 - **Results of the compiler before it is stopped for its memory.** A request that fails because of the memory limit could return what is known so far as `partial`.
 - **A wait for the file watcher in `impact` and `context`.** `check` waits 20 ms for reports of edits made just before the call. On a busy Windows machine, `impact` was told too late of an edit made right before the call in 18 of 876 runs with 20 edits each. macOS may take longer to report changes.
 - **Fairness between clients.** Each connection is limited to 32 requests at a time, but nothing keeps one client from occupying a language server that others need.
-- **Newer versions of `notify`.** A release that reports lost changes on Windows could replace `DirectoryWatcher`, once the minimum Rust version allows for it.
+- **`notify` on Windows.** Since version 9, it reports lost changes there as well and could replace `DirectoryWatcher`. The tests for lost changes have to pass with it first.
 - **A firm limit for remembered toolchains.** `DaemonState::toolchains` only forgets entries that are older than a minute, so many different clients within a minute make it grow for a while.
 - **Errors in nested worktrees as `errors_elsewhere`.** `DiagnosticsStore::errors_outside` does not leave them out. This only matters if a crate of the main checkout includes files of such a worktree.
 - **`tsserver` that hangs behind a TypeScript server.** `vtsls` passes requests on to it and may still answer others itself, so that it does not count as hung.

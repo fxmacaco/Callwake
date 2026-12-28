@@ -4,7 +4,7 @@
 
 ## Install
 
-- From a checkout of https://github.com/fxmacaco/callwake: `cargo install --path . --locked` (Rust 1.85 or newer)
+- From a checkout of https://github.com/fxmacaco/callwake: `cargo install --path . --locked` (Rust 1.91 or newer)
 
 Run `callwake doctor` afterwards. It lists the language servers it found and the state of the daemon. No configuration file is needed.
 

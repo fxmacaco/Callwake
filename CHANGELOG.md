@@ -17,6 +17,7 @@ Claude Code can now check every file right after it has edited it, and the MCP s
 ### Upgrading
 
 - Nothing is taken over from a version with the old name. Run its `install --uninstall` first, move your `config.toml` to the new directory that `callwake doctor` shows, and then run `callwake install`.
+- Building from source needs Rust 1.91 or newer.
 - If you relied on language servers, the TypeScript version or the Python environment of your projects, add the projects to `trusted_workspaces` in your `config.toml`. [Configuration](docs/CONFIGURATION.md#trusted-workspaces) explains how. Until then, Callwake uses the servers on your `PATH`, and a check is `partial` if this can change its result.
 - If a build script or private registry needs a token from the environment, add the name of the variable to `pass_env`.
 - Entries of `allowlisted_binaries` have to be absolute paths. Relative ones are now an error.
@@ -40,6 +41,7 @@ Claude Code can now check every file right after it has edited it, and the MCP s
 
 ### Changed
 
+- All dependencies are up to date. This needs Rust 1.91 to build, and drops `instant`, which is no longer maintained.
 - `callwake update` says that there is no public release, and how to update from a checkout, instead of blaming the connection.
 - For Rust, `check` and `hook` run `cargo check --all-targets` for the package of the file, or for the workspace if you check a directory. They no longer need `rust-analyzer` or wait until it has loaded the project. Errors in packages that use the changed one are only found by checking a directory.
 - Unknown keys in `callwake.toml` are errors that name the key and those expected. Before, a typing mistake was ignored. Checking a directory reads the file of every Rust package in it.
@@ -56,6 +58,7 @@ Claude Code can now check every file right after it has edited it, and the MCP s
 
 ### Fixed
 
+- `check` could take the first report of Pyright after an edit, which still describes the previous version, for the final one if it arrived at just the wrong moment.
 - `callwake install --dry-run` printed the whole file as changed if it was long, including anything secret in it. It now only shows the lines that change.
 - `callwake install` failed if `mcp_servers` was an inline table in the configuration of Codex, and dropped the other settings of an inline `callwake` entry.
 - Inline tables such as `security = { pass_env = ["A"] }` in `config.toml` were ignored. An `allowlisted_binaries` that is not a list is now an error.

@@ -623,7 +623,7 @@ fn parse_directory_changes(
 /// Reports changes in a directory and everything below it, on a thread of its own.
 ///
 /// Windows drops all changes that do not fit into a buffer between two requests. In contrast to
-/// version 7 of the `notify` crate, this says so.
+/// versions of the `notify` crate before 9, this says so.
 pub struct DirectoryWatcher {
     stop: Arc<OwnedKernelHandle>,
 }

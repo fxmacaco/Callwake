@@ -18,9 +18,7 @@ version = 2
 yanked = "deny"
 unmaintained = "all"
 unsound = "all"
-ignore = [
-    { id = "RUSTSEC-2024-0384", reason = "`instant` is unmaintained, not vulnerable, and only a dependency of notify 7. Remove this entry when notify is upgraded." },
-]
+ignore = []
 
 [licenses]
 version = 2
@@ -29,6 +27,7 @@ allow = [
     "Apache-2.0",
     "BSD-2-Clause",
     "BSD-3-Clause",
+    "BSL-1.0", # xxhash-rust, a dependency of notify
     "CC0-1.0", # notify
     "ISC",
     "MIT",

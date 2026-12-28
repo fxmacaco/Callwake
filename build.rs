@@ -29,7 +29,12 @@ fn embed_icon() -> Result<(), Box<dyn std::error::Error>> {
     assert!(count > 0);
     let mut group = ico[..6].to_vec();
     let mut images = Vec::new();
-    for (i, entry) in ico[6..6 + 16 * count].chunks_exact(16).enumerate() {
+    for (i, entry) in ico[6..6 + 16 * count]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .enumerate()
+    {
         let size = u32::from_le_bytes(entry[8..12].try_into()?) as usize;
         let start = u32::from_le_bytes(entry[12..].try_into()?) as usize;
         images.push(&ico[start..start + size]);

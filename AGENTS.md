@@ -42,7 +42,7 @@ cargo test --lib fuzzy                       # one module
 cargo test --test phase2_sessions_and_ipc    # one suite
 node scripts/truth-harness.mjs               # compares check and hook with cargo, tsc and pyright
 cargo deny check                             # needs: cargo install cargo-deny --locked
-cargo audit --deny warnings --ignore RUSTSEC-2024-0384   # needs: cargo install cargo-audit --locked
+cargo audit --deny warnings                  # needs: cargo install cargo-audit --locked
 cargo package --list --allow-dirty           # files that go into the crate
 bash .github/scripts/check-hygiene.sh        # looks at tracked files and commit messages
 ```

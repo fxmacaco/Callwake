@@ -2,7 +2,7 @@
 name = "callwake"
 version = "0.7.2"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.91"
 license = "MIT"
 authors = ["fxmacaco"]
 repository = "https://github.com/fxmacaco/callwake"
@@ -36,7 +36,7 @@ exclude = [
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-sha2 = "0.10"
+sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = [
     "io-std",
@@ -49,10 +49,10 @@ tokio = { version = "1", features = [
     "sync",
     "time",
 ] }
-toml_edit = "0.22"
+toml_edit = "0.25"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -68,12 +68,12 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [build-dependencies]
-object = { version = "0.36.7", default-features = false, features = ["write_std", "coff"] }
+object = { version = "0.41.1", default-features = false, features = ["write_std", "coff"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-# Its Windows backend loses changes without notice, see `DirectoryWatcher`.
-notify = "7"
+# Windows has its own `DirectoryWatcher`, written when `notify` lost changes there without notice.
+notify = "9"
 
 [dev-dependencies]
 tempfile = "3"
