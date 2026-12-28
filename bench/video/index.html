@@ -94,7 +94,7 @@ function setup(data) {
       short: "callwake check, the edited file, warm daemon", long: "pyright, the whole package", last: `The answer is there ${seconds(race.a - race.b)} s earlier.`,
       source: "same edit, same machine, to scale" },
     { from: 18.4, until: 22.8, a: file.without + refs.without, b: file.with + refs.with, format: count, what: "FEWER<br>TOKENS", style: { left: "588px", top: "73px", fontSize: "76px" },
-      short: "tokens with Callwake", long: "tokens without, for the same two questions", last: `And the check after an edit is ${(race.a / race.b).toFixed(1)}× faster than pyright on the whole package.`,
+      short: "tokens with Callwake", long: "tokens without, for the same two questions", last: `And ${(race.a / race.b).toFixed(1)}× faster than pyright on the whole package.`,
       source: "fastapi and hono, counted with o200k_base" },
   ];
 }
