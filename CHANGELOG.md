@@ -1,0 +1,91 @@
+# Changelog
+
+All notable changes to Callwake are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+The project is now called Callwake. The command, the MCP server, `callwake.toml`, the directories for configuration and data, and the variables `CALLWAKE_*` have the new name.
+
+A repository can no longer choose which programs run, and neither the daemon nor language servers see the secrets of your shell. [docs/SECURITY.md](docs/SECURITY.md) now names a test for every claim. The daemon that all of your shells and agents share no longer mixes up their environments, notices every change and replaces language servers that hang. For Rust, `check` now runs Cargo itself.
+
+The dashboard now returns daemon status while it checks installed language servers in the background. Concurrent requests share one scan.
+
+Claude Code can now check every file right after it has edited it, and the MCP server knows the version of the protocol without a handshake.
+
+### Upgrading
+
+- Nothing is taken over from a version with the old name. Run its `install --uninstall` first, move your `config.toml` to the new directory that `callwake doctor` shows, and then run `callwake install`.
+- If you relied on language servers, the TypeScript version or the Python environment of your projects, add the projects to `trusted_workspaces` in your `config.toml`. [Configuration](docs/CONFIGURATION.md#trusted-workspaces) explains how. Until then, Callwake uses the servers on your `PATH`, and a check is `partial` if this can change its result.
+- If a build script or private registry needs a token from the environment, add the name of the variable to `pass_env`.
+- Entries of `allowlisted_binaries` have to be absolute paths. Relative ones are now an error.
+- Run `callwake stop` after changing `config.toml`.
+- If your language servers need more than three quarters of the memory of the machine, set `CALLWAKE_MAX_MEMORY_MB`.
+
+### Added
+
+- `trusted_workspaces` in `config.toml` lists the directories whose own tools may run, and `pass_env` further environment variables for language servers.
+- `callwake doctor` names servers of the project that are not run, and mistakes in `config.toml` and `callwake.toml`. For each language, it shows which program runs for the current directory and where it was found, and whether the `callwake` on your `PATH` and the running daemon are the binary you called.
+- `callwake hook` gives up after 40 seconds, says that there is no verdict and exits with 3. `--max-wait` changes the time.
+- `callwake hook --claude` answers the `PostToolUse` hook of Claude Code, so that the model sees the status and the errors of a file right after its edit. The text of `callwake hook --file` never reached it. `callwake install --client claude --with-hook` sets it up, and `--uninstall` removes it.
+- The MCP server supports version 2026-07-28 of the protocol, in which requests need no `initialize`, next to the earlier ones. It also tells clients what it is for (`instructions`), and reports every 5 seconds that a call is still running if the client asks for progress.
+- `callwake doctor` names entries of `config.toml` without an effect, such as a misspelled key or a server that does not support the language, in JSON as `ignored_settings`.
+- `context` says how many definitions it has left out after the first five, in JSON as `omitted_definitions`.
+- The scope of a Rust file names the package that was compiled, in JSON as `scope.package`.
+- `CALLWAKE_MAX_MEMORY_MB` limits the memory of all language servers together. The default is three quarters of the physical memory. Unused servers are stopped first, and if that is not enough, the largest one in use.
+- `CALLWAKE_REQUEST_TIMEOUT_SECS` sets after how many seconds a call fails, 120 by default. Before, there was no limit for a call as a whole.
+- `callwake status --json` contains `max_memory_bytes` and `request_timeout_secs`.
+- Releases attest `SHA256SUMS.txt` as well as the archives, and the workflow verifies all attestations before it publishes a release.
+
+### Changed
+
+- `callwake update` says that there is no public release, and how to update from a checkout, instead of blaming the connection.
+- For Rust, `check` and `hook` run `cargo check --all-targets` for the package of the file, or for the workspace if you check a directory. They no longer need `rust-analyzer` or wait until it has loaded the project. Errors in packages that use the changed one are only found by checking a directory.
+- Unknown keys in `callwake.toml` are errors that name the key and those expected. Before, a typing mistake was ignored. Checking a directory reads the file of every Rust package in it.
+- The MCP server only agrees to versions of the protocol that it knows, and otherwise names the latest one with a handshake. Before, it agreed to any.
+- `callwake install` keeps an entry that already starts `callwake mcp`, and otherwise only changes its command. Before, it dropped everything else, such as `env` or the absolute path of the binary.
+- `check` and `hook` put messages on one line without the indentation and non-breaking spaces of the language server.
+- `check` skips files above 16 MiB and links that leave the workspace, and is `partial` then.
+- `impact` and `context` show the location but not the code of references and definitions outside of the workspace.
+- Outside of a git repository, tools are only looked for in the project itself and no longer in the directories above it.
+- Calls get a language server with the toolchain and the toolchain variables of the process that makes them. Before, all used those of the process that had started the daemon or the server. Calls with the same toolchain still share a server.
+- Concurrent calls of a client share one connection to the daemon instead of opening one each.
+- A linked worktree inside of the main checkout is no longer part of a check of the main checkout.
+- The daemon looks at the memory use every 5 seconds instead of every 15.
+
+### Fixed
+
+- `callwake install --dry-run` printed the whole file as changed if it was long, including anything secret in it. It now only shows the lines that change.
+- `callwake install` failed if `mcp_servers` was an inline table in the configuration of Codex, and dropped the other settings of an inline `callwake` entry.
+- Inline tables such as `security = { pass_env = ["A"] }` in `config.toml` were ignored. An `allowlisted_binaries` that is not a list is now an error.
+- On Windows, a console window could appear for a moment when the daemon asked `rust-analyzer` for its version, or when `callwake install` created the shortcut.
+- Depending on the sizes of the images in the icon, a build with the GNU toolchain on Windows did not start (error 14001).
+- `install.sh` and `install.ps1` failed to replace a `callwake` that was running.
+- `scripts/truth-harness.mjs` did not find `tsc` and `pyright` on Windows if npm had installed them, and reported missed errors if `tsc` and the language server had different default targets.
+- Language servers that ask for the workspace folders get them, instead of an answer that means that there are none.
+- A Rust file that no crate contains, or that a `cfg` leaves out, is `partial` whatever `rust-analyzer` says about it, and so is a directory with such a file. Each compiler error is listed once.
+- On macOS, a deleted file could stay known to the language server if it had been changed just before.
+- `callwake install` overwrote the backup of an earlier run and sorted the keys of JSON files. Backups are now kept, and `--uninstall` brings back the original bytes if nothing else has changed. It only deletes files that `install` has created.
+- On Windows, changes were lost without notice if many files changed at once, and results could then describe old files. Of 3,000 changes in a test, 2,998 went missing.
+- A renamed file was reported to the language server as changed instead of deleted, and files in a directory that was moved into the project or out of it were not reported at all.
+- A language server that hung stayed in use, so that every further call timed out as well. It is now replaced, and so is one that no longer reads its input, for which calls used to wait without end.
+- Cancelled calls, and those of a client that has ended, went on in the language server.
+- `callwake stop` and updates made calls of other clients fail. They are now sent again to the next daemon.
+- Edits in a worktree inside of the main checkout were reported to the language server of the main checkout.
+
+### Security
+
+- Language servers in `node_modules/.bin`, `.venv`, `venv` and `.conda` ran without being asked for, and so did those in directories of the workspace that are on `PATH`. They now need `trusted_workspaces`, and so do the TypeScript version and the Python interpreter of the project, which servers on `PATH` used to load, and a `cargo` in the workspace.
+- The daemon and language servers inherited all environment variables, including tokens, keys, passwords and SSH variables. They now only get those known to be needed.
+- The daemon accepted requests without a workspace and then read any file. It now rejects them.
+- On Windows, a path or link to a network share could make Callwake sign in to a foreign server, and so could the `binary` in a `callwake.toml`. Such paths, and those of devices, are now rejected without being opened.
+- A repository could name a link to a binary in `allowlisted_binaries`. The binary then started from the directory of the repository, where a launcher could find other files than its own.
+- Without a home directory, Callwake took a `callwake-config.toml` in the current directory for the configuration of the user.
+- Variables such as `VIRTUAL_ENV`, `PYTHONHOME` and `LD_LIBRARY_PATH` could make language servers load code from the workspace. Paths in an untrusted workspace are now removed from them.
+- `impact` and `context` could quote files outside of the workspace, and `callwake.toml` or `tsconfig.json` could be links to files elsewhere.
+- Files of any size were read into memory.
+- On Linux and macOS, Callwake no longer uses a socket directory that it cannot make private.
+- `cargo deny` bans libraries for network access, `cargo audit` runs as a CI job of its own, and workflows pin all actions to commits.
+
+Earlier versions are not part of this repository.

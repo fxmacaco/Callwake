@@ -1,0 +1,130 @@
+[package]
+name = "callwake"
+version = "0.7.2"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+authors = ["fxmacaco"]
+repository = "https://github.com/fxmacaco/callwake"
+description = "Persistent polyglot LSP daemon and MCP server for coding agents."
+keywords = ["lsp", "mcp", "daemon", "language-server", "cli"]
+categories = ["development-tools", "command-line-utilities"]
+readme = "README.md"
+# Only what is needed to build, document and license the crate. `assets/callwake.ico` has to
+# stay, because `build.rs` embeds it into Windows binaries.
+exclude = [
+    "/.github/",
+    "/_site-previews/",
+    "/assets/*.svg",
+    "/bench/",
+    "/scripts/",
+    "/site/",
+    "/skills/",
+    "/tests/repository_policy.rs",
+    "/deny.toml",
+    "/install.ps1",
+    "/install.sh",
+    "/llms.txt",
+    "/server.json",
+    "*.gif",
+    "*.mp4",
+    "*.png",
+    "*.webm",
+]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = [
+    "io-std",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+toml_edit = "0.22"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[build-dependencies]
+object = { version = "0.36.7", default-features = false, features = ["write_std", "coff"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+# Its Windows backend loses changes without notice, see `DirectoryWatcher`.
+notify = "7"
+
+[dev-dependencies]
+tempfile = "3"
+
+# These run their own `main`: the test binary doubles as the fake language server it tests
+# against.
+[[test]]
+name = "phase1_diagnostics_lifecycle"
+harness = false
+
+[[test]]
+name = "phase2_sessions_and_ipc"
+harness = false
+
+[[test]]
+name = "phase3_readiness_and_discovery"
+harness = false
+
+[[test]]
+name = "phase4_check_status"
+harness = false
+
+[[test]]
+name = "phase5_shared_daemon"
+harness = false
+
+[[test]]
+name = "security"
+harness = false
+
+[lints.rust]
+# System calls need `unsafe`. Code that makes them opts out explicitly and says why.
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+cloned_instead_of_copied = "warn"
+dbg_macro = "warn"
+inefficient_to_string = "warn"
+manual_let_else = "warn"
+semicolon_if_nothing_returned = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+uninlined_format_args = "warn"
+unused_async = "warn"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

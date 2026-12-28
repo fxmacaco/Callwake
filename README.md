@@ -1,0 +1,124 @@
+<img src="assets/callwake-avatar.png" width="112" height="112" alt="Callwake cursor with a blue and violet trail">
+
+# Callwake
+
+*Trace a symbol from definition to use.*
+
+Which files call this function? Where is its return type defined? Callwake keeps language servers running between queries so your editor or coding agent can look up references, types and diagnostics as you work. A single Rust binary provides the CLI, daemon and MCP server for TypeScript, JavaScript, Python, Rust and Go.
+
+The dashboard shows daemon status while it discovers installed language servers in the background. The CLI command is `callwake`.
+
+## Install Callwake
+
+From the root of this checkout, run the following commands to build Callwake and see which language servers it finds.
+
+```bash
+cargo install --path . --locked
+callwake doctor
+```
+
+To update Callwake, reinstall from your updated checkout with the same Cargo command.
+
+## Measure performance
+
+Run `callwake bench` in your project to compare your checker with a warm daemon. When comparing times, check the scope of each result: a single-file diagnostic and a whole-project check cover different work. See [benchmark methodology](docs/BENCHMARKS.md) for example commands.
+
+## MCP server
+
+Callwake works with any MCP client that supports stdio, with protocol versions from 2024-11-05 to 2026-07-28. Add it to the client's configuration:
+
+```json
+{
+  "mcpServers": {
+    "callwake": {
+      "command": "callwake",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+`callwake install --print-config json` prints this snippet, and `toml` prints it for TOML clients. `callwake install --dry-run` previews automatic setup for supported clients, and `callwake install` applies it and keeps a `.callwake.bak` backup of each file it changes, from which `--uninstall` restores the original. With `--client claude --with-hook`, Claude Code also gets the errors of every file it edits right after the edit. See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
+
+| Tool | Returns |
+| --- | --- |
+| `check` | Diagnostics for a file or directory, errors first, up to 20, and whether the result is complete |
+| `impact` | References to a symbol, counted per file with production code first, then up to 30 call sites (more with `limit` and `offset`) |
+| `context` | Type signature, documentation and definition of a symbol |
+| `outline` | Symbols in a file with their line ranges |
+
+## CLI
+
+Each tool is also a command:
+
+```bash
+callwake check src/router.ts
+callwake impact src/router.ts match --summary-only
+callwake context src/router.ts match
+callwake outline src/router.ts
+```
+
+| Command | Purpose |
+| --- | --- |
+| `callwake doctor` | Show which programs run and where they were found, and daemon health |
+| `callwake status` | Show the running daemon, its language servers and their memory use |
+| `callwake stop` | Stop the daemon |
+| `callwake hook --file <path>` | Post-edit check, states its status and lists errors |
+| `callwake hook --claude` | The same as a hook of Claude Code, set up with `callwake install --client claude --with-hook` |
+| `callwake bench` | Compare your own checker with a warm daemon |
+| `callwake stats` | Time and token totals in the terminal |
+| `callwake ui` | The same totals in a local dashboard (`127.0.0.1:4747`) |
+| `callwake update` | Query the `fxmacaco/callwake` release channel with `--check`. Running the command without this flag replaces the local build once there is a release |
+
+### What a result covers
+
+Every answer of `check` and `hook` states its status and scope. Only `complete` without errors means clean, and only for the scope it names:
+
+```text
+No diagnostics.
+[status: complete | scope: file src/router.ts only]
+```
+
+| Status | Meaning | Exit code |
+| --- | --- | ---: |
+| `complete` | The whole scope was checked in its current state. It may still list errors. | 0 |
+| `partial` | Some of the scope was not checked, or not to the end | 3 |
+| `stale` | The result may describe an earlier state of the files | 3 |
+| `unavailable` | Nothing was checked, for example because no language server is installed | 1 |
+
+There is no telemetry. Calls are recorded locally in JSON, and the dashboard binds only to `127.0.0.1`. `doctor` and `ui` look for a new release at most once a day; set `CALLWAKE_NO_UPDATE_CHECK=1` to turn that off.
+
+## Supported language servers
+
+| Language | Servers, in order of preference |
+| --- | --- |
+| TypeScript, JavaScript | `vtsls`, `typescript-language-server` |
+| Python | `basedpyright`, `pyright` |
+| Rust | `rust-analyzer`, and `cargo` for `check` |
+| Go | `gopls` |
+
+Callwake uses the servers on your `PATH`. Those that come with a project (`.venv`, `node_modules/.bin`) only run once you have added it to [`trusted_workspaces`](docs/CONFIGURATION.md#trusted-workspaces), because a repository could ship anything under these names.
+
+## Trade-offs
+
+- **It needs an installed language server**, or Cargo for `check` on Rust. Callwake has no parser or type checker of its own.
+- **The first call is cold.** It loads the project: 3.52 s on FastAPI and 13.38 s on ripgrep with 0.7.0 on Windows 11 ([one run each](docs/BENCHMARKS.md#command-line-unchanged-files)). `rust-analyzer` took about 1.5 GB of memory for ripgrep, measured with 0.1.0. Up to six language servers stay warm (`CALLWAKE_MAX_SERVERS`), and idle ones exit after 15 minutes (`CALLWAKE_IDLE_TIMEOUT_SECS`).
+- **A file is not the project.** `check` on a file says nothing about the files that use it. Check a directory, or run the project's own checker and tests before you finish.
+- **It is read-only.** Callwake reports and does not rewrite code.
+
+## Documentation
+
+| Read | To |
+| --- | --- |
+| [Configuration](docs/CONFIGURATION.md) | Choose language servers, set up clients, tune limits |
+| [Benchmarks](docs/BENCHMARKS.md) | See how 0.7.0 was measured and run it yourself |
+| [Architecture](ARCHITECTURE.md) | Learn how the CLI, daemon and MCP server fit together |
+| [Agent skill](skills/callwake/SKILL.md) | Teach a coding agent when to call which tool |
+| [AGENTS.md](AGENTS.md) | Work on this repository, as an agent or a person |
+| [Contributing](CONTRIBUTING.md) | Send a pull request |
+| [Security policy](SECURITY.md) | Report a vulnerability, or read the [threat model](docs/SECURITY.md) with a test for every claim |
+| [Changelog](CHANGELOG.md) | See what changed |
+
+## License
+
+[MIT](LICENSE)
