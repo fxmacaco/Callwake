@@ -8,7 +8,7 @@ Which files call this function? Where is its return type defined? Callwake keeps
 
 The dashboard shows daemon status while it discovers installed language servers in the background. The CLI command is `callwake`.
 
-<a href="site/media/callwake-comparison.mp4"><img src="site/media/callwake-comparison.png" width="100%" alt="Video, 23 seconds. After an edit in fastapi, callwake check on the edited file takes 0.56 s and pyright on the whole package 3.77 s: 6.7× faster. Two questions about fastapi and hono take 2,615 tokens instead of 48,514: 18.6× fewer."></a>
+<img src="site/media/callwake-comparison.gif" width="100%" alt="After an edit in fastapi, callwake check on the edited file takes 0.56 s and pyright on the whole package 3.77 s: 6.7× faster. Two questions about fastapi and hono take 2,615 tokens instead of 48,514: 18.6× fewer.">
 
 ## Install Callwake
 

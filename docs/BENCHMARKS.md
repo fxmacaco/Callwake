@@ -19,7 +19,7 @@ These are medians, and include starting the process. With the same flags, Callwa
 
 ## The comparison in the README
 
-The video and the table in the README show the current version on 2026-12-28, on Windows 11 with 12 logical CPUs. [`bench/video/data.json`](../bench/video/data.json) has all samples. Both repositories are at the commits listed below, and tokens are counted with the `o200k_base` encoding.
+The animation and the table in the README show the current version on 2026-12-28, on Windows 11 with 12 logical CPUs. [`bench/video/data.json`](../bench/video/data.json) has all samples. Both repositories are at the commits listed below, and tokens are counted with the `o200k_base` encoding.
 
 | Repository | Without Callwake | With Callwake | |
 | --- | ---: | ---: | ---: |
@@ -31,7 +31,7 @@ The video and the table in the README show the current version on 2026-12-28, on
 
 - `outline` lists every class and function with its lines, but not their code, and leaves out the innermost variables of this file. To change a function, an agent still has to read that part.
 - `git grep` finds 432 lines with the word in 63 files. `impact` lists all 16 references to this one method, in 12 files. The gain is smaller for names that are rare.
-- The first row is the race that opens the video. Both commands start at the same moment, right after an edit with a mistake, with the daemon already running and the project loaded. Both report the mistake at `applications.py:5131:27`. They do not do the same work: `pyright` also checks all other files of the package and prints `43 errors, 1 warning, 0 informations`, while Callwake only answers for the edited file. The last row compares the same file on both sides.
+- The first row is the race that opens the animation. Both commands start at the same moment, right after an edit with a mistake, with the daemon already running and the project loaded. Both report the mistake at `applications.py:5131:27`. They do not do the same work: `pyright` also checks all other files of the package and prints `43 errors, 1 warning, 0 informations`, while Callwake only answers for the edited file. The last row compares the same file on both sides.
 - The times are medians of 9 runs with pyright 1.1.414, which starts anew each time.
 - These are single questions and not the cost of a whole task, which also contains the prompt, the edits and the replies.
 
@@ -39,7 +39,7 @@ The video and the table in the README show the current version on 2026-12-28, on
 pip install tiktoken playwright imageio-ffmpeg
 npm install pyright@1.1.414
 python bench/video/measure.py --repos /path/to/repos --path node_modules/.bin   # writes data.json
-python bench/video/render.py                                                    # draws the video from it
+python bench/video/render.py                                                    # draws the animation from it
 ```
 
 ## Setup

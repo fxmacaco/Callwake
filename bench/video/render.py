@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""Renders the comparison video of the README from `index.html` and the numbers in `data.json`.
+"""Renders the animated comparison in the README from `index.html` and the numbers in `data.json`.
 
   pip install playwright imageio-ffmpeg
   python bench/video/render.py [--browser <chrome or chromium>] [--at 3.5,12 --out <dir>]
 
-Writes `site/media/callwake-comparison.mp4`, and a still of it with a play button for the README.
-`--at` only saves single frames.
+Writes `site/media/callwake-comparison.gif`. `--at` only saves single frames.
 """
 
 import argparse
@@ -19,9 +18,8 @@ from playwright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
 MEDIA = HERE.parents[1] / "site" / "media"
-FPS, WORKERS = 50, 4
-# The race is decided, `pyright` still runs.
-POSTER = 4.8
+# A GIF counts in hundredths of a second, so 25 frames per second are exact.
+FPS, WORKERS = 25, 4
 
 
 def capture(browser_path, moments, out):
@@ -34,7 +32,6 @@ def capture(browser_path, moments, out):
         page.evaluate("Promise.all([...document.fonts].map(font => font.load()))")
         for name, moment in moments:
             page.evaluate(f"render({moment})")
-            page.evaluate("shown => document.body.classList.toggle('poster', shown)", name == "poster")
             page.screenshot(path=str(Path(out) / f"{name}.png"))
         duration = page.evaluate("DURATION")
         browser.close()
@@ -54,6 +51,7 @@ def main():
     from imageio_ffmpeg import get_ffmpeg_exe
 
     MEDIA.mkdir(exist_ok=True)
+    gif = MEDIA / "callwake-comparison.gif"
     with tempfile.TemporaryDirectory(prefix="callwake-video-") as frames:
         duration = capture(args.browser, [], frames)
         moments = [(f"{i:05}", i / FPS) for i in range(round(duration * FPS))]
@@ -62,13 +60,12 @@ def main():
             for part in parts:
                 part.result()
         source = [get_ffmpeg_exe(), "-y", "-loglevel", "error", "-framerate", str(FPS), "-i", str(Path(frames) / "%05d.png")]
-        mp4 = ["-c:v", "libx264", "-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
-        subprocess.run([*source, *mp4, str(MEDIA / "callwake-comparison.mp4")], check=True)
-    capture(args.browser, [("poster", POSTER)], MEDIA)
-    (MEDIA / "poster.png").replace(MEDIA / "callwake-comparison.png")
-    for file in sorted(MEDIA.glob("callwake-comparison.*")):
-        print(f"{file.name}: {file.stat().st_size:,} bytes")
-    print(f"{duration} s")
+        palette = (
+            "scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=64:stats_mode=full[p];"
+            "[b][p]paletteuse=dither=none:diff_mode=rectangle"
+        )
+        subprocess.run([*source, "-vf", palette, "-loop", "0", str(gif)], check=True)
+    print(f"{gif.name}: {gif.stat().st_size:,} bytes, {duration} s")
 
 
 if __name__ == "__main__":
