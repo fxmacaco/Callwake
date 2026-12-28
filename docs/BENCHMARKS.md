@@ -23,20 +23,23 @@ The video and the table in the README show the current version on 2026-12-28, on
 
 | Repository | Without Callwake | With Callwake | |
 | --- | ---: | ---: | ---: |
+| fastapi | `pyright fastapi`: 3.77 s | `callwake check fastapi/applications.py`: 0.56 s | 6.7× faster |
 | fastapi | `cat fastapi/applications.py`: 37,399 tokens | `callwake outline fastapi/applications.py`: 2,042 tokens | 18.3× fewer |
 | hono | `git grep -nw match -- src`: 11,115 tokens | `callwake impact src/router.ts match`: 573 tokens | 19.4× fewer |
-| Both | 48,514 tokens | 2,615 tokens | 18.6× fewer |
-| fastapi | `pyright fastapi/applications.py`: 1.61 s | `callwake check fastapi/applications.py`: 0.55 s | 2.9× faster |
+| Both token rows | 48,514 tokens | 2,615 tokens | 18.6× fewer |
+| fastapi, the same file on both sides | `pyright fastapi/applications.py`: 1.42 s | `callwake check fastapi/applications.py`: 0.54 s | 2.6× faster |
 
 - `outline` lists every class and function with its lines, but not their code, and leaves out the innermost variables of this file. To change a function, an agent still has to read that part.
 - `git grep` finds 432 lines with the word in 63 files. `impact` lists all 16 references to this one method, in 12 files. The gain is smaller for names that are rare.
-- The times are medians of 9 runs, each after an edit. Both sides report the same 167 findings for the same file. `pyright` starts anew each time, while the daemon was already running with the project loaded. `pyright` was basedpyright 1.40.3.
-- These are three questions and not the cost of a whole task, which also contains the prompt, the edits and the replies.
+- The first row is the race that opens the video. Both commands start at the same moment, right after an edit with a mistake, with the daemon already running and the project loaded. Both report the mistake at `applications.py:5131:27`. They do not do the same work: `pyright` also checks all other files of the package and prints `43 errors, 1 warning, 0 informations`, while Callwake only answers for the edited file. The last row compares the same file on both sides.
+- The times are medians of 9 runs with pyright 1.1.414, which starts anew each time.
+- These are single questions and not the cost of a whole task, which also contains the prompt, the edits and the replies.
 
 ```bash
 pip install tiktoken playwright imageio-ffmpeg
-python bench/video/measure.py --repos /path/to/repos    # writes data.json
-python bench/video/render.py                            # draws the video from it
+npm install pyright@1.1.414
+python bench/video/measure.py --repos /path/to/repos --path node_modules/.bin   # writes data.json
+python bench/video/render.py                                                    # draws the video from it
 ```
 
 ## Setup

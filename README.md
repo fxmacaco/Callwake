@@ -8,7 +8,7 @@ Which files call this function? Where is its return type defined? Callwake keeps
 
 The dashboard shows daemon status while it discovers installed language servers in the background. The CLI command is `callwake`.
 
-<a href="site/media/callwake-comparison.mp4"><img src="site/media/callwake-comparison.gif" width="100%" alt="Two questions about fastapi and hono take 48,514 tokens with cat and git grep, and 2,615 with Callwake: 18.6× fewer. The check after an edit takes 1.61 s with pyright and 0.55 s with Callwake."></a>
+<a href="site/media/callwake-comparison.mp4"><img src="site/media/callwake-comparison.png" width="100%" alt="Video, 23 seconds. After an edit in fastapi, callwake check on the edited file takes 0.56 s and pyright on the whole package 3.77 s: 6.7× faster. Two questions about fastapi and hono take 2,615 tokens instead of 48,514: 18.6× fewer."></a>
 
 ## Install Callwake
 
@@ -25,9 +25,9 @@ To update Callwake, reinstall from your updated checkout with the same Cargo com
 
 | Question | Without Callwake | With Callwake | |
 | --- | ---: | ---: | ---: |
+| Did my edit break it? | 3.77 s (`pyright`, whole package) | **0.56 s** (`check`, edited file) | 6.7× faster |
 | What is in this file? | 37,399 tokens (`cat`) | **2,042 tokens** (`outline`) | 18.3× fewer |
 | Who uses `match`? | 11,115 tokens (`git grep`) | **573 tokens** (`impact`) | 19.4× fewer |
-| Did my edit break this file? | 1.61 s (`pyright`) | **0.55 s** (`check`) | 2.9× faster |
 
 Measured on fastapi and hono with a warm daemon. [How, and what the numbers leave out](docs/BENCHMARKS.md#the-comparison-in-the-readme).
 

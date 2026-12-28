@@ -4,7 +4,8 @@
   pip install playwright imageio-ffmpeg
   python bench/video/render.py [--browser <chrome or chromium>] [--at 3.5,12 --out <dir>]
 
-Writes `site/media/callwake-comparison.gif` and `.mp4`. `--at` only saves single frames.
+Writes `site/media/callwake-comparison.mp4`, and a still of it with a play button for the README.
+`--at` only saves single frames.
 """
 
 import argparse
@@ -18,8 +19,9 @@ from playwright.sync_api import sync_playwright
 
 HERE = Path(__file__).resolve().parent
 MEDIA = HERE.parents[1] / "site" / "media"
-# A GIF counts in hundredths of a second, so 25 frames per second are exact.
-FPS, GIF_FPS, WORKERS = 50, 25, 4
+FPS, WORKERS = 50, 4
+# The race is decided, `pyright` still runs.
+POSTER = 4.8
 
 
 def capture(browser_path, moments, out):
@@ -32,6 +34,7 @@ def capture(browser_path, moments, out):
         page.evaluate("Promise.all([...document.fonts].map(font => font.load()))")
         for name, moment in moments:
             page.evaluate(f"render({moment})")
+            page.evaluate("shown => document.body.classList.toggle('poster', shown)", name == "poster")
             page.screenshot(path=str(Path(out) / f"{name}.png"))
         duration = page.evaluate("DURATION")
         browser.close()
@@ -61,13 +64,11 @@ def main():
         source = [get_ffmpeg_exe(), "-y", "-loglevel", "error", "-framerate", str(FPS), "-i", str(Path(frames) / "%05d.png")]
         mp4 = ["-c:v", "libx264", "-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart"]
         subprocess.run([*source, *mp4, str(MEDIA / "callwake-comparison.mp4")], check=True)
-        gif = (
-            f"fps={GIF_FPS},scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=64:stats_mode=full[p];"
-            "[b][p]paletteuse=dither=none:diff_mode=rectangle"
-        )
-        subprocess.run([*source, "-vf", gif, str(MEDIA / "callwake-comparison.gif")], check=True)
+    capture(args.browser, [("poster", POSTER)], MEDIA)
+    (MEDIA / "poster.png").replace(MEDIA / "callwake-comparison.png")
     for file in sorted(MEDIA.glob("callwake-comparison.*")):
-        print(f"{file.name}: {file.stat().st_size:,} bytes, {duration} s")
+        print(f"{file.name}: {file.stat().st_size:,} bytes")
+    print(f"{duration} s")
 
 
 if __name__ == "__main__":
