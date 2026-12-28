@@ -1,5 +1,6 @@
 pub(crate) mod cargo;
 pub mod client;
+pub(crate) mod dependencies;
 pub mod files;
 pub(crate) mod listing;
 pub mod logger;

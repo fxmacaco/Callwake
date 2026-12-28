@@ -69,6 +69,10 @@ const TESTS: &[(&str, fn())] = &[
         evicted_servers_are_shut_down,
     ),
     (
+        "servers_without_a_use_are_shut_down",
+        servers_without_a_use_are_shut_down,
+    ),
+    (
         "cli_reports_indexing_and_prunes_dead_server",
         cli_reports_indexing_and_prunes_dead_server,
     ),
@@ -354,6 +358,39 @@ fn evicted_servers_are_shut_down() {
         first.count("exit") == 2
     });
     assert_eq!(second.count("exit"), 0);
+}
+
+fn servers_without_a_use_are_shut_down() {
+    let workspace = Workspace::new("echo");
+    let file = workspace.write("main.ts", "export const a = 1;\n");
+    let daemon = Daemon::new();
+    daemon.check(&file);
+    daemon.enforce_limits();
+    assert_eq!(daemon.server_pids().len(), 1);
+
+    workspace.write("node_modules/dep/index.d.ts", "export {};\n");
+    daemon.enforce_limits();
+    assert!(daemon.server_pids().is_empty());
+    wait_until("server with the old packages to exit", || {
+        workspace.count("exit") == 1
+    });
+
+    daemon.check(&file);
+    let [pid] = daemon.server_pids()[..] else {
+        panic!("one server");
+    };
+    // The directory itself stays, because it is the working directory of the server.
+    for entry in fs::read_dir(workspace.root()).expect("list workspace") {
+        let path = entry.expect("entry").path();
+        let removed = if path.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        removed.expect("remove entry");
+    }
+    daemon.enforce_limits();
+    assert!(daemon.server_pids().is_empty(), "{pid}");
 }
 
 fn cli_reports_indexing_and_prunes_dead_server() {

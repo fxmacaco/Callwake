@@ -102,7 +102,7 @@ The toolchain is a hash (`toolchain_id` in `src/daemon/registry.rs`) of the lang
 
 A linked worktree may be inside of the main checkout. Its files belong to its own sessions only: the watcher, checks of a directory and the stored diagnostics of the main checkout leave them out.
 
-`src/daemon/server/pool.rs` keeps at most six sessions (`CALLWAKE_MAX_SERVERS`) and evicts the least recently used one. Every request holds a lease on its session, and a session with leases is never evicted, so there can be more than six for a while. Concurrent requests for the same new workspace share one start, and a slow start does not hold up other workspaces. A session is replaced when its server exits, the git branch or a `tsconfig.json` changes, or it is not known which files changed. A request that fails because the server died is repeated once on a new session, unless it was stopped for its use of memory.
+`src/daemon/server/pool.rs` keeps at most six sessions (`CALLWAKE_MAX_SERVERS`) and evicts the least recently used one. Every request holds a lease on its session, and a session with leases is never evicted, so there can be more than six for a while. Concurrent requests for the same new workspace share one start, and a slow start does not hold up other workspaces. A session is replaced when its server exits, the git branch or a `tsconfig.json` changes, packages are installed or removed, or it is not known which files changed. A request that fails because the server died is repeated once on a new session, unless it was stopped for its use of memory.
 
 **Hung servers.** After a request that timed out or was abandoned, and after a check that is not complete, `src/lsp/client.rs` sends the server a request that it has to reject. If the server says nothing at all until five seconds after it was asked, it is ended, and requests that came later are repeated on a new one. Two things give it more time, namely half of the time that a request may take, which is 60 seconds by default:
 
@@ -110,6 +110,8 @@ A linked worktree may be inside of the main checkout. Its files belong to its ow
 - It replaces a server that was hung, and has not answered anything yet. Pyright says nothing while it analyzes a large file, and would otherwise be replaced over and over.
 
 A server that leaves a message unread for the longer time is ended even if it is not silent. Messages to a server are written by a task of their own, so an abandoned request never leaves half a message behind.
+
+**Installed packages.** Servers notice new packages late or never, and the watcher leaves out their directories because of their size. `src/daemon/dependencies.rs` compares the times of the files that package managers write to `node_modules`, and of the package directories of Python environments, with those at the start of the server. A server that is not in use is stopped within seconds after such a change, or after its project was deleted. On Windows, Node.js reports the removal of a watched directory without end, so a TypeScript server would keep a processor busy from `npm ci` until the next request.
 
 **Watched files.** `src/daemon/sync.rs` collects the changes of a workspace until the next request passes them on. When a directory is moved away, no platform says what was in it, so `src/daemon/listing.rs` keeps the names of all files, and each one is reported as deleted. If a path is gone that was never listed, or changes were lost, the session is replaced. On Linux, a new directory is only watched once it has been reported. It is listed after that, and if it is gone by then, nobody knows what was in it and the session is replaced as well.
 
@@ -127,10 +129,12 @@ Built-in servers are looked for in these places:
 
 | Language | Built-in servers, in order of preference |
 | --- | --- |
-| TypeScript, JavaScript | `vtsls`, `typescript-language-server` |
+| TypeScript, JavaScript | `vtsls`, `tsc`, `typescript-language-server` |
 | Python | `basedpyright`, `pyright` |
 | Rust | `rust-analyzer` |
 | Go | `gopls` |
+
+`tsc` is a server itself since TypeScript 7, and an older one is passed over. It comes first if the project uses version 7 or later, and last if it uses an older one, so that the results are those of its own compiler. If they are not, because no such server is installed or the project is not trusted, `check` is `partial`.
 
 Servers in `PATH` can run programs of the project as well: TypeScript servers load its compiler and BasedPyright starts the interpreter of its virtual environment. In an untrusted project, `src/lsp/untrusted.rs` turns this off with `initializationOptions` and finds out whether that changes the result, which is then `partial`.
 
@@ -140,9 +144,9 @@ The daemon and the servers do not inherit the environment. `src/environment.rs` 
 
 Most servers answer while they are still loading, from whatever they know by then, and the answer looks complete. Every result of `check` therefore has a status, defined in `src/lsp/verdict.rs`: `complete`, `partial`, `stale` or `unavailable`. An unknown status counts as `partial`, and only `complete` may be shown as clean. Three modules decide which one it is.
 
-**`src/lsp/readiness.rs`** tracks whether the project has been loaded. Each server announces it differently: `rust-analyzer` with its `quiescent` status, Pyright and BasedPyright with a log message about the source files found, TypeScript servers with the end of a progress report. Requests wait for that signal, by default up to 30 seconds for Rust, 20 for Go and 15 for the others (`CALLWAKE_INDEXING_TIMEOUT_SECS`). After that, the partial answer is returned and marked as `indexing`.
+**`src/lsp/readiness.rs`** tracks whether the project has been loaded. Each server announces it differently: `rust-analyzer` with its `quiescent` status, Pyright and BasedPyright with a log message about the source files found, `vtsls` and `typescript-language-server` with the end of a progress report. TypeScript 7 loads what it needs before it answers, so that nothing has to be waited for. Requests wait for that signal, by default up to 30 seconds for Rust, 20 for Go and 15 for the others (`CALLWAKE_INDEXING_TIMEOUT_SECS`). After that, the partial answer is returned and marked as `indexing`.
 
-**`src/lsp/settle.rs`** decides how long `check` waits for diagnostics. Servers push them, return them on request, or both, and `src/lsp/diagnostics.rs` merges the two. What was pushed before the latest edit is not taken for its result. A warm server gets up to two seconds to report on an edited file. TypeScript servers that only push can never be `complete`, because they report in parts without saying which one is the last. A broken `tsconfig.json` or Pyright configuration, which the servers replace by defaults without a word, makes the result `partial`.
+**`src/lsp/settle.rs`** decides how long `check` waits for diagnostics. Servers push them, return them on request, or both, and `src/lsp/diagnostics.rs` merges the two. What was pushed before the latest edit is not taken for its result. A warm server gets up to two seconds to report on an edited file. TypeScript servers that only push can never be `complete`, because they report in parts without saying which one is the last. A broken `tsconfig.json` or Pyright configuration, which the servers replace by defaults, makes the result `partial`.
 
 **`src/daemon/server/compile.rs`** answers `check` for Rust with a run of `cargo check` that belongs to the daemon, without a language server. `rust-analyzer` lacks most compiler errors, such as those of the borrow checker, and only passes on some of what the compiler says. `src/daemon/cargo.rs` starts the run for the package of the file, or for the whole workspace if a directory is checked: all targets, the default features, and with `--keep-going`, so that the first error does not hide others. A result for a file names the package in its scope. Four things decide whether it is `complete`:
 

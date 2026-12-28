@@ -34,7 +34,7 @@ A `callwake.toml` inside a repository can select a server, but never introduce a
 | Claim | Proof |
 | --- | --- |
 | `cmd`, `exec`, `shell` and `args` are rejected. | `rejects_shell_or_args_in_repo_config` |
-| `preset` only accepts the built-in servers: `vtsls`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer` and `gopls`. | `rejects_unknown_preset_in_repo_config` |
+| `preset` only accepts the built-in servers: `vtsls`, `tsc`, `typescript-language-server`, `basedpyright`, `pyright`, `rust-analyzer` and `gopls`. | `rejects_unknown_preset_in_repo_config` |
 | `command` and `binary` only accept an absolute path that you have listed in `allowlisted_binaries` in your own configuration. | `rejects_arbitrary_command_in_repo_config`, `permits_binary_explicitly_allowlisted_in_global_config` |
 | The path that you listed is the one that starts, even if the repository names a link to it. | `repositories_cannot_move_an_allowlisted_binary` |
 | A workspace cannot stand in for your own configuration, not even if you have no home directory. | `workspaces_cannot_provide_the_configuration_of_the_user` |

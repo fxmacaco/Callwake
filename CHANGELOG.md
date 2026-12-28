@@ -6,6 +6,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-28
+
+TypeScript 7 works, and every check of a TypeScript project now says so if it was not made by the version of the project. Callwake also notices installed packages, and no longer leaves a language server running that keeps a processor busy.
+
+### Upgrading
+
+- `typescript-language-server` does not work with TypeScript 7, which `npm install -g typescript` installs now. If it is your only server, run `npm install -g @vtsls/language-server`, or `npm install -g typescript-language-server typescript@6`.
+
+### Added
+
+- `tsc` of TypeScript 7 or later is a built-in language server with the preset `tsc`. It comes first in projects that use version 7 and last in those with an older one. Without a TypeScript in the project, it is used if `vtsls` is not installed. An older `tsc` is passed over.
+- The MCP tools `impact`, `context` and `outline` are marked as read-only (`readOnlyHint`), so that clients such as Claude Code can run several calls at once.
+- The truth harness compares a TypeScript server of your choice with the compiler (`--typescript-server`).
+
+### Changed
+
+- The advice for a missing server depends on the version of TypeScript in the project.
+- Checking a directory leaves out Python environments and caches whatever their name is (`pyvenv.cfg`, `CACHEDIR.TAG`), `.conda`, `.tox`, `.nox`, `site-packages` and Go modules in `vendor`. Such a directory can still be checked by its name.
+- `callwake doctor` calls a missing server by its program instead of `binary '...'`.
+- The workflow for the MCP registry uses a fixed version of `mcp-publisher` with a known checksum.
+- `thiserror` is up to date.
+
+### Fixed
+
+- `check` in a trusted repository with several packages used the TypeScript that `vtsls` brings along instead of the one in the `node_modules` of the repository, and called the result `complete`. It now uses the version of the project.
+- A check with another version of TypeScript than that of a trusted project was `complete`. It is `partial` and names both versions, as it already was for projects that are not trusted.
+- Packages that were installed after a server had started were not noticed: never by Pyright and BasedPyright, and for some seconds not by TypeScript servers. The server is now replaced when the packages in `node_modules` or in the Python environment change.
+- On Windows, a TypeScript server used a whole processor from the moment `node_modules` or the project was deleted, for example by `npm ci`, until it was replaced or stopped after 15 minutes. It is now stopped within seconds.
+- On Windows, the project from which the daemon was started could not be deleted or moved until the daemon ended.
+- `impact` and `context` could miss an edit made right before the call.
+- Requests without parameters contained `"params": null`, which JSON-RPC does not allow. TypeScript 7 refused to shut down because of it.
+
 ## [0.8.0] - 2026-12-28
 
 The first release of Callwake.

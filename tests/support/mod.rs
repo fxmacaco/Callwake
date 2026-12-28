@@ -215,6 +215,19 @@ impl Workspace {
         workspace
     }
 
+    /// TypeScript project checked with TypeScript 7 itself, which is in the returned directory.
+    pub fn native_typescript() -> (Self, PathBuf) {
+        let workspace = Self::empty("native");
+        workspace.write("tsconfig.json", "{}\n");
+        workspace.write("callwake.toml", "[servers.typescript]\npreset = \"tsc\"\n");
+        let package = workspace.outside("typescript");
+        let bin = package.join("bin");
+        install_server(&bin, "tsc", None);
+        let manifest = "{ \"name\": \"typescript\", \"version\": \"7.1.2\" }";
+        fs::write(package.join("package.json"), manifest).expect("write manifest");
+        (workspace, bin)
+    }
+
     /// Python project checked with `pyright`.
     pub fn python(behavior: &str) -> Self {
         let workspace = Self::empty(behavior);
@@ -932,7 +945,8 @@ pub mod fake_server {
                         .count();
                     let pull = matches!(
                         self.behavior.as_str(),
-                        "indexing"
+                        "native"
+                            | "indexing"
                             | "hybrid"
                             | "rejects-pull"
                             | "refreshes"
@@ -944,7 +958,7 @@ pub mod fake_server {
                     respond(
                         id,
                         json!({
-                            "serverInfo": { "name": "fake-server" },
+                            "serverInfo": { "name": "fake-server", "version": "7.1.2" },
                             "capabilities": {
                                 "textDocumentSync": 1,
                                 "executeCommandProvider": (self.behavior == "reads-once")
@@ -972,6 +986,8 @@ pub mod fake_server {
                     hang();
                 }
                 "initialized" if self.behavior == "reads-late" => self.await_signal("go-on"),
+                // Nothing waits for what it is loading.
+                "initialized" if self.behavior == "native" => progress("begin"),
                 "initialized" => self.start_loading(),
                 "textDocument/didOpen" | "textDocument/didChange" => {
                     self.report(uri, version);
@@ -1032,7 +1048,9 @@ pub mod fake_server {
                     }
                     respond(id, json!({ "kind": "full", "items": [] }));
                 }
-                "textDocument/diagnostic" if self.behavior == "analyzes-text" => {
+                "textDocument/diagnostic"
+                    if matches!(self.behavior.as_str(), "analyzes-text" | "native") =>
+                {
                     let (_, name) = uri.rsplit_once('/').expect("document URI");
                     let items: Vec<Value> = self
                         .errors()
@@ -1041,6 +1059,10 @@ pub mod fake_server {
                         .map(|(_, message)| diagnostic(&message))
                         .collect();
                     respond(id, json!({ "kind": "full", "items": items }));
+                    self.pulls += 1;
+                    if self.behavior == "native" && self.pulls == 1 {
+                        self.report_config(uri);
+                    }
                 }
                 "textDocument/diagnostic" if self.behavior == "rejects-at-shutdown" => {
                     let text = format!("pulled from server {}", self.instance);
@@ -1145,6 +1167,24 @@ pub mod fake_server {
             }
         }
 
+        /// Like TypeScript 7: reports on the configuration once, a moment after the first answer.
+        fn report_config(&self, uri: &str) {
+            let root = self.state.ancestors().nth(2).expect("workspace root");
+            let text = fs::read_to_string(root.join("tsconfig.json")).expect("read tsconfig.json");
+            let (folder, _) = uri.rsplit_once('/').expect("document URI");
+            std::thread::sleep(Duration::from_millis(20));
+            let problem = diagnostic("Unknown compiler option 'strikt'.");
+            let problems: Vec<Value> = text
+                .contains("strikt")
+                .then_some(problem)
+                .into_iter()
+                .collect();
+            notify(
+                "textDocument/publishDiagnostics",
+                json!({ "uri": format!("{folder}/tsconfig.json"), "diagnostics": problems }),
+            );
+        }
+
         /// The files in the workspace that contain the word `broken`, and what is wrong.
         fn errors(&self) -> Vec<(String, String)> {
             let broken = self.files_with("broken").into_iter();
@@ -1244,7 +1284,7 @@ pub mod fake_server {
             match self.behavior.as_str() {
                 "indexing" | "refreshes" | "refreshes-in-flight" | "analyzes-text" => {}
                 // Like a server that has not got to the file yet.
-                "loads" => {}
+                "loads" | "native" => {}
                 "rejects-at-shutdown" => {}
                 "reads-once" => notify(
                     "textDocument/publishDiagnostics",

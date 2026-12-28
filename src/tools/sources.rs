@@ -94,12 +94,20 @@ pub fn collect_source_files(dir: &Path, workspace_root: &Path) -> SourceFiles {
     let mut candidates = Vec::new();
     let mut entries_left = MAX_ENTRIES;
     let mut dirs = vec![(dir.to_path_buf(), false)];
+    let mut is_first = true;
     while let Some((dir, in_output)) = dirs.pop() {
         let Ok(entries) = fs::read_dir(&dir) else {
             found.truncated = true;
             continue;
         };
-        for entry in entries.flatten() {
+        // One more than may be looked at, to notice that there are too many.
+        let entries: Vec<_> = entries.flatten().take(entries_left + 1).collect();
+        // Whoever asks about such a directory by name gets an answer.
+        if !is_first && is_marked_as_foreign(&dir, &entries) {
+            continue;
+        }
+        is_first = false;
+        for entry in entries {
             if entries_left == 0 {
                 found.truncated = true;
                 break;
@@ -166,6 +174,18 @@ fn is_linked_dir(kind: fs::FileType, path: &Path) -> bool {
     }
 }
 
+/// Returns true if one of the `entries` of `dir` tells that everything in there was downloaded or
+/// generated, whatever the name of the directory is.
+fn is_marked_as_foreign(dir: &Path, entries: &[fs::DirEntry]) -> bool {
+    let is_vendor = dir.file_name().is_some_and(|name| name == "vendor");
+    entries.iter().any(|entry| {
+        let name = entry.file_name();
+        // Python environments, caches such as the target directory of Cargo, and copies of Go
+        // modules.
+        name == "pyvenv.cfg" || name == "CACHEDIR.TAG" || (is_vendor && name == "modules.txt")
+    })
+}
+
 enum DirKind {
     Source,
     /// Normally contains generated files, but may also contain modules.
@@ -180,6 +200,10 @@ fn dir_kind(path: &Path) -> DirKind {
         "node_modules",
         ".venv",
         "venv",
+        ".conda",
+        ".tox",
+        ".nox",
+        "site-packages",
         "__pycache__",
         ".next",
         ".cache",
@@ -355,13 +379,25 @@ mod tests {
             "target/debug/build/x/out/gen.rs",
             "dist/bundle.js",
             "build/types.d.ts",
+            "env/pyvenv.cfg",
+            "env/Lib/six.py",
+            "tools/out/CACHEDIR.TAG",
+            "tools/out/gen.rs",
+            "vendor/modules.txt",
+            "vendor/example.com/dep/dep.go",
+            ".tox/py314/lib/six.py",
         ] {
             write(root, ignored, b"x");
         }
         assert_eq!(collect_source_files(root, root), SourceFiles::default());
 
+        let environment = root.join("env");
+        let found = collect_source_files(&environment, root);
+        assert_eq!(found.files, [environment.join("Lib/six.py")]);
+
         let expected = [
             write(root, "a/b/c/d/e/f/deep.py", b"x = 1\n"),
+            write(root, "a/vendor/own.go", b"package own\n"),
             write(root, "build/gen.rs", b"fn main() {}\n"),
             write(root, "src/index.ts", b"export {};\n"),
             write(root, "src/types.d.ts", b"export {};\n"),

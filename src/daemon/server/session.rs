@@ -1,6 +1,8 @@
 //! A single language server session and how it is started.
 
 use std::collections::HashMap;
+use std::fs;
+use std::io::ErrorKind;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{lock, DaemonState};
+use crate::daemon::dependencies::Dependencies;
 use crate::daemon::registry::{
     load_repo_config, load_user_config, resolve_server, toolchain_id, SearchPath,
 };
@@ -92,6 +95,8 @@ pub(super) struct WorkspaceSession {
     watcher: Option<WorkspaceWatcher>,
     /// Records the branch the server was started on.
     git_head: Option<GitHeadWatcher>,
+    /// The packages that were installed when the server was started.
+    dependencies: Option<Dependencies>,
     /// Held while sending document notifications, so concurrent requests cannot reorder
     /// them or observe a version before the server has received it.
     pub(super) documents: AsyncMutex<DocumentSyncState>,
@@ -150,6 +155,9 @@ impl WorkspaceSession {
         }
         if self.is_config_outdated() {
             return Some("the project configuration changed".to_string());
+        }
+        if self.has_other_packages() {
+            return Some("packages were installed or removed".to_string());
         }
         // Compare against the branch at startup without updating it, so that every
         // concurrent request notices the switch.
@@ -247,8 +255,34 @@ impl WorkspaceSession {
         self.config_outdated.load(Ordering::SeqCst) || self.watcher.as_ref().is_some_and(is_pending)
     }
 
+    /// Returns why nothing will ever use the server for `root` again, even without a request.
+    ///
+    /// On Windows, Node.js reports the removal of a directory that it watches over and over again.
+    /// A TypeScript server that is left alone after that keeps a processor busy, and its working
+    /// directory cannot be removed.
+    pub(super) fn obsolete_reason(&self, root: &Path) -> Option<&'static str> {
+        let is_gone = match fs::read_dir(root) {
+            Ok(mut entries) => entries.next().is_none(),
+            Err(err) => err.kind() == ErrorKind::NotFound,
+        };
+        if is_gone {
+            return Some("the project was removed");
+        }
+        self.has_other_packages()
+            .then_some("packages were installed or removed")
+    }
+
+    /// Returns true if packages were installed or removed since the server was started.
+    pub(super) fn has_other_packages(&self) -> bool {
+        let dependencies = self.dependencies.as_ref();
+        dependencies.is_some_and(Dependencies::have_changed)
+    }
+
     /// Waits until the server can be expected to know the current configuration of the project.
     pub(super) async fn wait_for_config_reload(&self) {
+        if !self.client.capabilities().tsserver_requests {
+            return;
+        }
         let changed_at = *lock(&self.config_changed_at);
         if let Some(at) = changed_at {
             tokio::time::sleep_until((at + CONFIG_RELOAD_DELAY).into()).await;
@@ -380,15 +414,19 @@ impl DaemonState {
         // `rust-analyzer --version`, so keep them away from the threads serving requests.
         let (language, root) = (key.language, key.manifest_root.clone());
         let search = client.search_path();
-        let (resolved, git_head, (project_root, diagnostics_root)) = run_blocking(move || {
+        let (resolved, git_head, dependencies, roots) = run_blocking(move || {
             let global_cfg = load_user_config()?;
             let repo_cfg = load_repo_config(&root, &global_cfg)?;
             let resolved =
                 resolve_server(language, &root, &global_cfg, repo_cfg.as_ref(), &search)?;
             let roots = project_roots(language, &root)?;
-            Ok((resolved, GitHeadWatcher::for_workspace(&root), roots))
+            // Before the server looks at them.
+            let dependencies = Dependencies::of(&resolved, language);
+            let git_head = GitHeadWatcher::for_workspace(&root);
+            Ok((resolved, git_head, dependencies, roots))
         })
         .await?;
+        let (project_root, diagnostics_root) = roots;
         self.logger.info(
             "daemon:session",
             &format!(
@@ -425,6 +463,7 @@ impl DaemonState {
             executable: resolved.executable,
             watcher: watcher.await.unwrap_or_default(),
             git_head,
+            dependencies,
             config_changed_at: Mutex::new(None),
             config_outdated: AtomicBool::new(false),
             documents: AsyncMutex::new(DocumentSyncState::with_max_open(

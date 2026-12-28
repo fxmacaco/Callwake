@@ -84,6 +84,9 @@ pub struct McpSchemaStats {
 pub fn mcp_tools_list_result() -> Value {
     let string = json!({ "type": "string" });
     let integer = json!({ "type": "integer" });
+    // Lets clients run several calls at once. It is not true of `check`, because Cargo runs build
+    // scripts and writes to the target directory.
+    let reads_only = json!({ "readOnlyHint": true });
     json!({
         "tools": [
             {
@@ -98,6 +101,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "impact",
+                "annotations": reads_only,
                 "description": "Full cross-file blast radius of a symbol: reference counts per file, production code first, then call sites. Use before a rename, refactor or signature change; unlike grep it skips same-named symbols, comments and strings.",
                 "inputSchema": {
                     "type": "object",
@@ -116,6 +120,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "context",
+                "annotations": reads_only,
                 "description": "Resolved type signature and definition of a symbol. Use for overloaded, shadowed, inherited or imported names, where grep is ambiguous.",
                 "inputSchema": {
                     "type": "object",
@@ -129,6 +134,7 @@ pub fn mcp_tools_list_result() -> Value {
             },
             {
                 "name": "outline",
+                "annotations": reads_only,
                 "description": "Symbols of a file with line ranges. Use before reading a large file, then read only the lines you need.",
                 "inputSchema": {
                     "type": "object",
@@ -141,9 +147,15 @@ pub fn mcp_tools_list_result() -> Value {
 }
 
 /// Computes exact character length and conservative token estimate (`ceil(chars / 4)`)
-/// of the serialized `tools/list` schema payload.
+/// of the serialized `tools/list` schema payload, except for annotations, which are for the client
+/// and not for the model.
 pub fn mcp_tools_schema_stats() -> McpSchemaStats {
-    let payload = mcp_tools_list_result();
+    let mut payload = mcp_tools_list_result();
+    for tool in payload["tools"].as_array_mut().into_iter().flatten() {
+        if let Some(tool) = tool.as_object_mut() {
+            tool.remove("annotations");
+        }
+    }
     let serialized = serde_json::to_string(&payload).unwrap_or_default();
     let chars = serialized.chars().count();
     let tool_count = payload
@@ -894,8 +906,11 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, vec!["check", "impact", "context", "outline"]);
-        for name in names {
+        for (index, name) in names.into_iter().enumerate() {
             assert!(INSTRUCTIONS.contains(name), "{name}");
+            // Checking Rust code runs its build scripts.
+            let reads_only = &payload["tools"][index]["annotations"]["readOnlyHint"];
+            assert_eq!(reads_only == true, name != "check", "{name}");
         }
         assert!(INSTRUCTIONS.chars().count() <= 300, "{INSTRUCTIONS}");
         assert!(!INSTRUCTIONS.contains("  "), "{INSTRUCTIONS}");

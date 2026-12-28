@@ -45,6 +45,7 @@ body:
       label: Language server
       options:
         - vtsls
+        - tsc (TypeScript 7 or later)
         - typescript-language-server
         - basedpyright
         - pyright

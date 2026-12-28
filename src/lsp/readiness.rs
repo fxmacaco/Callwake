@@ -65,6 +65,9 @@ pub enum ReadinessSignal {
     /// or any published diagnostics. A second process that only sees single files answers
     /// until then.
     ProjectLoad,
+    /// The server of TypeScript 7: none. It loads the project before it answers anything about a
+    /// file, so its answers are always final.
+    OnDemand,
     /// Everything else: ready unless some progress is reported.
     #[default]
     ProgressOnly,
@@ -77,6 +80,7 @@ impl ReadinessSignal {
             Some("rust-analyzer") => Self::ServerStatus,
             Some("pyright" | "basedpyright") => Self::SourceScan,
             Some("vtsls" | "typescript-language-server") => Self::ProjectLoad,
+            Some("tsc") => Self::OnDemand,
             _ => Self::ProgressOnly,
         }
     }
@@ -179,6 +183,7 @@ impl ProgressTracker {
             ReadinessSignal::ServerStatus | ReadinessSignal::ProjectLoad => {
                 missing_signal || self.has_running_work()
             }
+            ReadinessSignal::OnDemand => false,
             ReadinessSignal::ProgressOnly => self.has_running_work(),
         }
     }
@@ -635,6 +640,12 @@ mod tests {
 
     #[test]
     fn missing_signal_is_not_awaited_forever() {
+        // Its progress is about projects that no request is waiting for.
+        let mut on_demand = ProgressTracker::new(ReadinessSignal::for_preset(Some("tsc")));
+        on_demand.on_initialized(true);
+        on_demand.on_progress("t".to_string(), "begin", "Loading");
+        assert_eq!(loading(&on_demand), [false, false]);
+
         for preset in ["rust-analyzer", "pyright", "vtsls"] {
             let mut tracker = tracker(preset);
             assert!(tracker.is_loading(QueryScope::Project), "{preset}");

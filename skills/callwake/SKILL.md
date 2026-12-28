@@ -2,7 +2,7 @@
 name: callwake
 description: Get diagnostics, references, type signatures and file outlines from a warm language server with the Callwake CLI or MCP server. Use after editing TypeScript, JavaScript, Python, Rust or Go code to check for errors, before renaming or changing the signature of a symbol to see what it affects, and before reading a large source file.
 license: MIT
-compatibility: Requires the callwake binary and an installed language server for the project's language (vtsls, typescript-language-server, basedpyright, pyright, rust-analyzer or gopls).
+compatibility: Requires the callwake binary and an installed language server for the project's language (vtsls, tsc of TypeScript 7, typescript-language-server, basedpyright, pyright, rust-analyzer or gopls).
 metadata:
   repository: https://github.com/fxmacaco/callwake
 ---
@@ -154,14 +154,14 @@ Shows which language servers were found and where, which program runs for each l
 
 ```text
 $ callwake doctor
-callwake doctor v0.8.0 (protocol v1)
+callwake doctor v0.9.0 (protocol v1)
 This binary:    /home/me/.cargo/bin/callwake
 On PATH:        this binary
 ...
 Daemon status:  stopped
 
 Language Servers:
-  [MISSING] pyright                      (python               ) -> binary 'pyright-langserver' not found; install: npm install -g pyright
+  [MISSING] pyright                      (python               ) -> pyright-langserver not found; install: npm install -g pyright
   [OK]      rust-analyzer                (rust                 ) -> /home/me/.cargo/bin/rust-analyzer [PATH]
 
 Runs for files in /home/me/shop:

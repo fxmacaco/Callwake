@@ -1,5 +1,6 @@
 //! Daemon startup, listener, watchdog and shutdown.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -54,7 +55,10 @@ impl DaemonState {
             ready
         };
 
-        // 4. Memory of each server including its child processes. One that is in use is left
+        // 4. Stop those that the next request would replace anyway, or that have no project anymore.
+        let sessions = self.evict_obsolete(sessions, &mut evicted).await;
+
+        // 5. Memory of each server including its child processes. One that is in use is left
         // alone until a later tick.
         let memory = measure_memory(&sessions).await;
         let mut remaining = Vec::new();
@@ -76,10 +80,10 @@ impl DaemonState {
             }
         }
 
-        // 5. Memory of all servers together.
+        // 6. Memory of all servers together.
         self.enforce_total_memory(remaining, &mut evicted);
 
-        // 6. Shutdown daemon itself if completely idle for TTL with zero active sessions.
+        // 7. Shutdown daemon itself if completely idle for TTL with zero active sessions.
         let idle_for = now.saturating_duration_since(*lock(&self.last_activity));
         if idle_for >= self.config.idle_ttl && lock(&self.pool).slots.is_empty() {
             self.logger
@@ -98,6 +102,34 @@ impl DaemonState {
             );
             retire_sessions([session]);
         }
+    }
+
+    /// Removes the unused ones of `sessions` that nothing will use again, and returns the others.
+    async fn evict_obsolete(
+        &self,
+        sessions: Vec<(SessionKey, Arc<WorkspaceSession>)>,
+        evicted: &mut Vec<(SessionKey, Arc<WorkspaceSession>, String)>,
+    ) -> Vec<(SessionKey, Arc<WorkspaceSession>)> {
+        let candidates = sessions.clone();
+        let find = move || {
+            let reasons = candidates
+                .iter()
+                .map(|(key, session)| session.obsolete_reason(&key.manifest_root));
+            reasons.collect::<Vec<_>>()
+        };
+        let Ok(reasons) = tokio::task::spawn_blocking(find).await else {
+            return sessions;
+        };
+        let mut remaining = Vec::new();
+        for ((key, session), reason) in sessions.into_iter().zip(reasons) {
+            match reason {
+                Some(reason) if self.remove_unused_session(&key, &session) => {
+                    evicted.push((key, session, reason.to_string()));
+                }
+                _ => remaining.push((key, session)),
+            }
+        }
+        remaining
     }
 
     /// Stops servers until the rest of them stays below the limit for all together. `sessions`
@@ -175,6 +207,14 @@ pub(super) async fn measure_memory(
 /// Strictly writes zero output to `stdout`; all telemetry goes to rotating log files.
 pub async fn run_foreground_daemon(config: DaemonConfig) -> Result<()> {
     let logger = FileLogger::new(config.log_dir.clone());
+    // Whichever project the first request was made in: Windows does not allow to delete the working
+    // directory of a process, and `rustup` would choose a toolchain for it.
+    let own_dir = std::env::current_exe().ok();
+    if let Some(dir) = own_dir.as_deref().and_then(Path::parent) {
+        if let Err(err) = std::env::set_current_dir(dir) {
+            logger.warn("daemon:start", &format!("cannot leave the project: {err}"));
+        }
+    }
     logger.info(
         "daemon:start",
         &format!(

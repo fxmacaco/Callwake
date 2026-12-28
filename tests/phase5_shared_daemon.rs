@@ -82,6 +82,10 @@ const TESTS: &[(&str, fn())] = &[
         clients_only_share_a_server_with_the_same_toolchain,
     ),
     (
+        "projects_can_be_deleted_while_the_daemon_runs",
+        projects_can_be_deleted_while_the_daemon_runs,
+    ),
+    (
         "servers_get_the_environment_of_their_client",
         servers_get_the_environment_of_their_client,
     ),
@@ -552,6 +556,21 @@ fn clients_only_share_a_server_with_the_same_toolchain() {
     assert_eq!(check(&[&theirs, &ours]), "main.py from server 2");
     assert_eq!(workspace.count("initialize"), 2);
     assert_eq!(daemon.server_pids().len(), 2);
+}
+
+fn projects_can_be_deleted_while_the_daemon_runs() {
+    let workspace = Workspace::new("echo");
+    let cli = Cli::new(&workspace);
+    let started = cli.run(&["daemon"]);
+    assert!(started.status.success(), "{started:?}");
+    let root = workspace.root();
+    // The program that was started may take a moment to leave it.
+    wait_until("project to be deleted", || {
+        fs::remove_dir_all(root).is_ok() || !root.exists()
+    });
+    // For the commands that follow.
+    fs::create_dir(root).expect("create project again");
+    assert_eq!(cli.active_workspaces().len(), 0);
 }
 
 fn servers_get_the_environment_of_their_client() {

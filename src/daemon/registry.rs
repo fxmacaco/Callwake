@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -14,7 +14,7 @@ use crate::daemon::root::{
     canonicalize_best_effort, confine_path_to_workspace, enclosing_checkout, language_root,
     leads_off_disk, metadata_on_disk, Language,
 };
-use crate::daemon::trust::{WithheldTools, WorkspaceTrust, VENV_DIRS};
+use crate::daemon::trust::{is_native_typescript, WithheldTools, WorkspaceTrust, VENV_DIRS};
 use crate::environment::{self, ClientEnv};
 use crate::error::{CallwakeError, Result};
 use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix};
@@ -34,6 +34,15 @@ impl ServerPreset {
     fn owned_default_args(&self) -> Vec<String> {
         self.default_args.iter().map(ToString::to_string).collect()
     }
+
+    /// Names what was looked for in messages to the user.
+    pub fn searched_program(&self) -> String {
+        match self.id {
+            // There may well be an older one.
+            "tsc" => "tsc of TypeScript 7 or later".to_string(),
+            _ => self.binary_name.to_string(),
+        }
+    }
 }
 
 /// All trusted built-in language server presets.
@@ -46,11 +55,19 @@ pub const BUILTIN_PRESETS: &[ServerPreset] = &[
         install_hint: "npm install -g @vtsls/language-server",
     },
     ServerPreset {
+        id: "tsc",
+        binary_name: "tsc",
+        default_args: &["--lsp", "--stdio"],
+        languages: &[Language::TypeScript, Language::JavaScript],
+        install_hint: "npm install -g typescript",
+    },
+    ServerPreset {
         id: "typescript-language-server",
         binary_name: "typescript-language-server",
         default_args: &["--stdio"],
         languages: &[Language::TypeScript, Language::JavaScript],
-        install_hint: "npm install -g typescript-language-server typescript",
+        // Version 7 does not have the program that this server needs.
+        install_hint: "npm install -g typescript-language-server typescript@6",
     },
     ServerPreset {
         id: "basedpyright",
@@ -82,10 +99,12 @@ pub const BUILTIN_PRESETS: &[ServerPreset] = &[
     },
 ];
 
-/// Returns the server to suggest to users who have none for `language`.
-fn suggested_preset(language: Language) -> Option<&'static ServerPreset> {
+/// Returns the server to suggest to users who have none for `language`. `has_old_typescript` tells
+/// that the project uses a version of TypeScript that is no server itself.
+fn suggested_preset(language: Language, has_old_typescript: bool) -> Option<&'static ServerPreset> {
     preset_by_id(match language {
-        Language::TypeScript | Language::JavaScript => "typescript-language-server",
+        Language::TypeScript | Language::JavaScript if has_old_typescript => "vtsls",
+        Language::TypeScript | Language::JavaScript => "tsc",
         Language::Python => "pyright",
         Language::Rust => "rust-analyzer",
         Language::Go => "gopls",
@@ -490,9 +509,9 @@ pub struct ResolvedServer {
     /// The other variables to start the server with.
     #[serde(skip)]
     pub environment: Vec<(OsString, OsString)>,
-    /// Tools of the project that the user has not allowed to run.
+    /// What the user allows to run in the project, if the server is for one.
     #[serde(skip)]
-    pub withheld: Option<WithheldTools>,
+    pub trust: Option<WorkspaceTrust>,
 }
 
 impl ResolvedServer {
@@ -504,11 +523,16 @@ impl ResolvedServer {
             .map(|preset| preset.id)
     }
 
+    /// Returns the tools of the project that the user has not allowed to run.
+    pub fn withheld(&self) -> Option<WithheldTools> {
+        self.trust.as_ref()?.withheld()
+    }
+
     /// Returns true unless `program` is part of a project that the user does not trust.
     pub fn may_run(&self, program: &Path) -> bool {
-        self.withheld
+        self.trust
             .as_ref()
-            .is_none_or(|withheld| withheld.trust().allows(program))
+            .is_none_or(|trust| trust.allows(program))
     }
 
     /// Returns the program and arguments to start this server with.
@@ -591,9 +615,12 @@ fn parse_npm_launcher(contents: &str) -> Option<&str> {
         let relative = LAUNCHER_DIRS
             .iter()
             .find_map(|dir| quoted.strip_prefix(dir))?;
-        let is_script = [".js", ".cjs", ".mjs"]
-            .iter()
-            .any(|ext| relative.ends_with(ext));
+        // Some scripts have no extension, such as that of TypeScript.
+        let name = relative.rsplit(['\\', '/']).next()?;
+        let is_script = !name.contains('.')
+            || [".js", ".cjs", ".mjs"]
+                .iter()
+                .any(|extension| name.ends_with(extension));
         // The program directly precedes the script: `node`, a quoted path to it, or the
         // variable that holds one of both.
         let program = program.trim_end();
@@ -782,8 +809,43 @@ impl<'a> ToolSearch<'a> {
             })
             // Directories in `PATH` can contain links into the workspace.
             .filter(|(exe, _)| self.trust.allows(exe))
-            // A broken rustup proxy must not shadow a working binary later in `PATH`.
-            .find(|(exe, _)| preset.id != "rust-analyzer" || self.is_runnable_rust_analyzer(exe))
+            .find(|(exe, _)| match preset.id {
+                // A broken rustup proxy must not shadow a working binary later in `PATH`.
+                "rust-analyzer" => self.is_runnable_rust_analyzer(exe),
+                "tsc" => self.is_native_typescript(exe),
+                _ => true,
+            })
+    }
+
+    /// Returns true if the compiler `tsc` is recent enough to be a language server as well.
+    fn is_native_typescript(&self, tsc: &Path) -> bool {
+        #[cfg(windows)]
+        let script = resolve_npm_launcher(tsc, Some(&self.path_env()), |program| {
+            self.trust.allows(program)
+        })
+        .map(|(_, script)| script);
+        #[cfg(not(windows))]
+        let script: Option<PathBuf> = None;
+        let version = typescript_package_version(script.as_deref().unwrap_or(tsc)).or_else(|| {
+            let output = version_output(tsc, self.variables())?;
+            let text = String::from_utf8(output.stdout).ok()?;
+            Some(text.trim().strip_prefix("Version ")?.to_string())
+        });
+        version.is_some_and(|version| is_native_typescript(&version))
+    }
+
+    /// Returns the presets for `language`, the best one for the project first.
+    fn presets(&self, language: Language) -> Vec<&'static ServerPreset> {
+        let mut presets = presets_for_language(language);
+        if matches!(language, Language::TypeScript | Language::JavaScript) {
+            // Only one that runs the version of the project reports the same as its compiler.
+            let typescript = self.trust.typescript();
+            presets.sort_by_key(|preset| match &typescript {
+                Some(found) => found.is_native() != (preset.id == "tsc"),
+                None => false,
+            });
+        }
+        presets
     }
 
     /// Finds a tool that is not a language server.
@@ -796,13 +858,23 @@ impl<'a> ToolSearch<'a> {
     }
 
     fn is_runnable_rust_analyzer(&self, exe: &Path) -> bool {
+        is_runnable_rust_analyzer_with(exe, self.variables())
+    }
+
+    /// Returns the whole environment for a program.
+    fn variables(&self) -> Vec<(OsString, OsString)> {
         let mut vars = self.environment();
         vars.push(("PATH".into(), self.path_env()));
-        is_runnable_rust_analyzer_with(exe, vars)
+        vars
     }
 
     /// Returns a server that would have been found if the user trusted the workspace.
     fn find_ignored(&self, presets: &[&ServerPreset]) -> Option<PathBuf> {
+        let is_server = |preset: &ServerPreset| {
+            let typescript = || self.trust.typescript();
+            preset.id != "tsc" || typescript().is_some_and(|found| found.is_native())
+        };
+        let presets: Vec<_> = presets.iter().filter(|preset| is_server(preset)).collect();
         self.ignored
             .iter()
             // Do not look at what links of the workspace lead to.
@@ -866,7 +938,7 @@ pub fn resolve_server(
             source,
             path_env: Some(tools.path_env()),
             environment: tools.environment(),
-            withheld: tools.trust.withheld(),
+            trust: Some(tools.trust.clone()),
         })
     };
     let found_preset = |preset: &ServerPreset, (executable, source)| {
@@ -894,7 +966,7 @@ pub fn resolve_server(
                     Some(location) => found_preset(preset, location),
                     None => Err(CallwakeError::ServerNotFound {
                         language: lang_key.to_string(),
-                        tried: vec![preset.binary_name.to_string()],
+                        tried: vec![preset.searched_program()],
                         install_hint: preset.install_hint.to_string(),
                         ignored: tools.find_ignored(&[preset]),
                     }),
@@ -905,7 +977,7 @@ pub fn resolve_server(
     }
 
     // 2. The server the user prefers, wherever it is installed.
-    let presets = presets_for_language(language);
+    let presets = tools.presets(language);
     let preferred = global
         .preferred_presets
         .get(lang_key)
@@ -929,11 +1001,14 @@ pub fn resolve_server(
         language: lang_key.to_string(),
         tried: presets
             .iter()
-            .map(|preset| preset.binary_name.to_string())
+            .map(|preset| preset.searched_program())
             .collect(),
         install_hint: preferred
             .copied()
-            .or_else(|| suggested_preset(language))
+            .or_else(|| {
+                let typescript = tools.trust.typescript();
+                suggested_preset(language, typescript.is_some_and(|found| !found.is_native()))
+            })
             .map_or_else(String::new, |preset| preset.install_hint.to_string()),
         ignored: tools.find_ignored(&presets),
     })
@@ -969,7 +1044,7 @@ pub fn toolchain_id(
             .filter_map(|(dir, _)| find_executable_in_dir(dir, name))
             .filter(|exe| tools.trust.allows(exe));
         // Any of these may be the first one that runs, which takes long to find out.
-        let candidates = if name == "rust-analyzer" {
+        let candidates = if matches!(name, "rust-analyzer" | "tsc") {
             usize::MAX
         } else {
             1
@@ -1018,6 +1093,16 @@ pub fn is_runnable_rust_analyzer(exe: &Path) -> bool {
 }
 
 fn is_runnable_rust_analyzer_with(exe: &Path, vars: Vec<(OsString, OsString)>) -> bool {
+    let Some(output) = version_output(exe, vars) else {
+        return false;
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    is_valid_rust_analyzer_version_output(output.status.success(), &stdout, &stderr)
+}
+
+/// Runs `exe --version` with nothing but `vars` as its environment.
+fn version_output(exe: &Path, vars: Vec<(OsString, OsString)>) -> Option<Output> {
     let mut command = Command::new(exe);
     command
         .arg("--version")
@@ -1030,12 +1115,20 @@ fn is_runnable_rust_analyzer_with(exe: &Path, vars: Vec<(OsString, OsString)>) -
         &mut command,
         windows_sys::Win32::System::Threading::CREATE_NO_WINDOW,
     );
-    let Ok(output) = command.output() else {
-        return false;
-    };
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    is_valid_rust_analyzer_version_output(output.status.success(), &stdout, &stderr)
+    command.output().ok()
+}
+
+/// Returns the version of the TypeScript package that contains the program `tsc`, which may be a
+/// link to it. `None` if it is not laid out like one.
+fn typescript_package_version(tsc: &Path) -> Option<String> {
+    let tsc = fs::canonicalize(tsc).ok()?;
+    let package = tsc.parent()?.parent()?;
+    let manifest = fs::read_to_string(package.join("package.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    let name = manifest["name"].as_str()?;
+    let is_typescript = name == "typescript" || name.starts_with("@typescript/");
+    let version = manifest["version"].as_str().filter(|_| is_typescript)?;
+    Some(version.to_string())
 }
 
 fn is_valid_rust_analyzer_version_output(success: bool, stdout: &str, stderr: &str) -> bool {
@@ -1402,6 +1495,7 @@ preset = "evil-custom-lsp"
             assert_eq!(resolved.args, ["--stdio"], "{name}");
             assert_eq!(resolved.executable, tmp.path().join(name));
         }
+        assert_eq!(resolve("tsc.exe").args, ["--lsp", "--stdio"]);
         assert_eq!(resolve("gopls").args, ["serve"]);
         for name in ["rust-analyzer", "my-custom-lsp", "vtsls.old"] {
             assert!(resolve(name).args.is_empty(), "{name}");
@@ -1449,6 +1543,8 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
             parse_npm_launcher(&NPM_LAUNCHER.replace('\n', "\r\n")),
             Some(r"..\pyright\langserver.index.js")
         );
+        let tsc = NPM_LAUNCHER.replace(r"..\pyright\langserver.index.js", r"..\typescript\bin\tsc");
+        assert_eq!(parse_npm_launcher(&tsc), Some(r"..\typescript\bin\tsc"));
 
         for unsupported in [
             // Flags, a module path, or another interpreter would be lost.
@@ -1482,7 +1578,7 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
             source: ResolutionSource::WorkspaceNodeModules,
             path_env: None,
             environment: Vec::new(),
-            withheld: None,
+            trust: None,
         };
 
         // Without the script the launcher is left alone and reports the problem itself.
@@ -1578,6 +1674,52 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
     }
 
     #[test]
+    fn typescript_projects_get_a_server_for_their_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let [root, client] = ["root", "client"].map(|name| tmp.path().join(name));
+        let [project, installed] =
+            [&root, &client].map(|dir| dir.join("node_modules").join("typescript"));
+        for package in [&project, &installed] {
+            fs::create_dir_all(package.join("lib")).unwrap();
+        }
+        let set_version = |package: &Path, version: &str| {
+            let manifest = format!(r#"{{ "name": "typescript", "version": "{version}" }}"#);
+            fs::write(package.join("package.json"), manifest).unwrap();
+        };
+        let tsc = install(&installed.join("bin"), "tsc");
+        let search = SearchPath::new(installed.join("bin").to_str(), None);
+        let resolve = |search: &SearchPath| resolve_in(Language::TypeScript, &root, search);
+        let hint = || match resolve(&search).unwrap_err() {
+            CallwakeError::ServerNotFound { install_hint, .. } => install_hint,
+            err => panic!("{err}"),
+        };
+
+        // An older one only compiles.
+        set_version(&installed, "6.0.3");
+        assert_eq!(hint(), "npm install -g typescript");
+        fs::write(project.join("lib/tsserver.js"), "").unwrap();
+        set_version(&project, "5.9.3");
+        assert_eq!(hint(), "npm install -g @vtsls/language-server");
+
+        set_version(&installed, "7.1.2");
+        let resolved = resolve(&search).unwrap();
+        assert_eq!(resolved.executable, tsc);
+        assert_eq!(resolved.args, ["--lsp", "--stdio"]);
+
+        // Both are there.
+        let vtsls = install(&client, "vtsls");
+        let both = joined(&[&installed.join("bin"), &client]);
+        let both = SearchPath::new(Some(&both), None);
+        let found = || resolve(&both).unwrap().executable;
+        assert_eq!(found(), vtsls);
+        set_version(&project, "7.1.2");
+        assert_eq!(found(), tsc);
+        // Nothing tells which version is wanted.
+        fs::remove_dir_all(&project).unwrap();
+        assert_eq!(found(), vtsls);
+    }
+
+    #[test]
     fn packages_find_tools_of_their_repository_but_not_beyond() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().join("repo");
@@ -1650,12 +1792,12 @@ endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\..\py
             let elsewhere = install(&client, binary);
             let resolved = resolve(&GlobalConfig::default()).unwrap();
             assert_eq!(resolved.executable, elsewhere);
+            assert!(resolved.withheld().is_some());
             assert_eq!(resolved.path_env.unwrap(), client);
-            assert!(resolved.withheld.is_some());
 
             let resolved = resolve(&trusting(&repo)).unwrap();
             assert_eq!(resolved.executable, own);
-            assert_eq!(resolved.withheld, None);
+            assert_eq!(resolved.withheld(), None);
         }
     }
 

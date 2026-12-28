@@ -305,6 +305,8 @@ impl DaemonState {
     async fn rpc_impact(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
         let params = &req.params;
         let symbol = required_str_param(params, "symbol")?;
+        // References in a file that was edited just now would have old positions, or be missing.
+        tokio::time::sleep(WATCHER_DELAY).await;
         let mut document = self.sync_requested_file(req, watch).await?;
         let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
 
@@ -323,6 +325,7 @@ impl DaemonState {
     async fn rpc_context(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
         let params = &req.params;
         let symbol = required_str_param(params, "symbol")?;
+        tokio::time::sleep(WATCHER_DELAY).await;
         let mut document = self.sync_requested_file(req, watch).await?;
         let requested = RequestedSymbol::new(params, symbol, document.take_text()?)?;
 
@@ -418,7 +421,7 @@ async fn has_changed(
 ) -> bool {
     let session: &WorkspaceSession = &document.session;
     let documents = session.documents.lock().await;
-    if session.is_config_outdated() {
+    if session.is_config_outdated() || session.has_other_packages() {
         return true;
     }
     // Another request may have sent an edit in the meantime, so that nothing is unsent.

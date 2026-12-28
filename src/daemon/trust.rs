@@ -128,6 +128,36 @@ impl WorkspaceTrust {
         self.dirs.first().is_some_and(|root| self.allows(root))
     }
 
+    /// Returns the closest TypeScript package that the project has installed.
+    pub fn typescript(&self) -> Option<ProjectTypeScript> {
+        self.dirs.iter().find_map(|dir| {
+            let package = dir.join("node_modules/typescript");
+            let manifest = package.join("package.json");
+            let tsserver = package.join("lib/tsserver.js");
+            if self.allows(&tsserver) {
+                let version = fs::read_to_string(manifest)
+                    .ok()
+                    .and_then(|manifest| version_in(&manifest));
+                let found = ProjectTypeScript {
+                    version,
+                    tsserver: tsserver.is_file().then_some(tsserver),
+                    is_withheld: false,
+                };
+                return (found.tsserver.is_some() || found.is_native()).then_some(found);
+            }
+            let read = |path: &Path| match read_text_within(&self.boundary, path) {
+                Err(CallwakeError::FileNotFound(_)) => None,
+                read => Some(read.unwrap_or_default()),
+            };
+            let manifest = read(&manifest).or_else(|| read(&tsserver))?;
+            Some(ProjectTypeScript {
+                version: version_in(&manifest),
+                tsserver: None,
+                is_withheld: true,
+            })
+        })
+    }
+
     /// Returns the tools of the project that must not be used, or `None` if all of them may.
     pub fn withheld(&self) -> Option<WithheldTools> {
         let is_withheld = self.dirs.iter().any(|dir| !self.allows(dir));
@@ -145,11 +175,26 @@ pub struct WithheldTools {
 
 /// The TypeScript package that a server would load for the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ProjectTypeScript {
-    /// The path of its `tsserver.js`.
-    Allowed(PathBuf),
-    /// Its version, if it says which one it is.
-    Withheld(Option<String>),
+pub struct ProjectTypeScript {
+    /// `None` if it does not say which one it is.
+    pub version: Option<String>,
+    /// The path of its `tsserver.js`, unless it must not be used or has none, like TypeScript 7.
+    pub tsserver: Option<PathBuf>,
+    /// The user does not trust it.
+    pub is_withheld: bool,
+}
+
+impl ProjectTypeScript {
+    /// Returns true if the compiler is a language server itself instead of coming with `tsserver`.
+    pub fn is_native(&self) -> bool {
+        self.version.as_deref().is_some_and(is_native_typescript)
+    }
+}
+
+/// Returns true for versions of TypeScript that speak the language server protocol themselves.
+pub fn is_native_typescript(version: &str) -> bool {
+    let major = version.split('.').next().unwrap_or_default();
+    major.parse().is_ok_and(|major: u32| major >= 7)
 }
 
 impl WithheldTools {
@@ -180,39 +225,12 @@ impl WithheldTools {
                 !self.trust.allows(venv) || pythons.any(|python| !self.trust.allows(&python))
             })
     }
+}
 
-    /// Returns the closest TypeScript package that the project has installed.
-    pub fn typescript(&self) -> Option<ProjectTypeScript> {
-        self.trust.dirs.iter().find_map(|dir| {
-            let package = dir.join("node_modules/typescript");
-            let tsserver = package.join("lib/tsserver.js");
-            if self.trust.allows(&tsserver) {
-                return tsserver
-                    .is_file()
-                    .then_some(ProjectTypeScript::Allowed(tsserver));
-            }
-            let read = |path: &Path| match read_text_within(&self.trust.boundary, path) {
-                Err(CallwakeError::FileNotFound(_)) => None,
-                read => Some(read.unwrap_or_default()),
-            };
-            let manifest = read(&package.join("package.json")).or_else(|| read(&tsserver))?;
-            let version = serde_json::from_str::<Value>(&manifest)
-                .ok()
-                .and_then(|manifest| manifest["version"].as_str().map(str::to_string));
-            Some(ProjectTypeScript::Withheld(version))
-        })
-    }
-
-    /// Returns the version of the TypeScript package of the project if it has one that must not be
-    /// used.
-    pub fn typescript_version(&self) -> Option<String> {
-        match self.typescript()? {
-            ProjectTypeScript::Allowed(_) => None,
-            ProjectTypeScript::Withheld(version) => {
-                Some(version.unwrap_or_else(|| "of unknown version".to_string()))
-            }
-        }
-    }
+/// Returns the version in the text of a `package.json`.
+fn version_in(manifest: &str) -> Option<String> {
+    let manifest: Value = serde_json::from_str(manifest).ok()?;
+    manifest["version"].as_str().map(str::to_string)
 }
 
 #[cfg(test)]
@@ -340,7 +358,7 @@ mod tests {
         dir(top.join(".venv"));
         let withheld = trust(&package, &[]).withheld().unwrap();
         assert_eq!(withheld.python_environment(), None);
-        assert_eq!(withheld.typescript_version(), None);
+        assert_eq!(withheld.trust().typescript(), None);
 
         let outside = dir(top.join("environments"));
         assert!(link_dir(&outside, &repo.join("venv")));
@@ -349,12 +367,48 @@ mod tests {
         assert_eq!(withheld.python_environment(), Some(own));
 
         for (dir_of, manifest, version) in [
-            (&repo, r#"{"version":"5.9.2"}"#, "5.9.2"),
-            (&package, "{}", "of unknown version"),
+            (&repo, r#"{"version":"5.9.2"}"#, Some("5.9.2")),
+            (&package, "{}", None),
         ] {
             let typescript = dir(dir_of.join("node_modules/typescript"));
             fs::write(typescript.join("package.json"), manifest).unwrap();
-            assert_eq!(withheld.typescript_version().unwrap(), version);
+            let found = withheld.trust().typescript().unwrap();
+            assert_eq!(found.version.as_deref(), version);
+            assert!(found.is_withheld);
+            assert_eq!(found.tsserver, None);
+        }
+    }
+
+    #[test]
+    fn typescript_without_tsserver_only_counts_if_it_is_a_server_itself() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = fs::canonicalize(tmp.path()).unwrap().join("repo");
+        let package = repo.join("package");
+        let install = |dir: &Path, version: &str| {
+            let typescript = dir.join("node_modules/typescript");
+            fs::create_dir_all(typescript.join("lib")).unwrap();
+            let manifest = format!(r#"{{"version":"{version}"}}"#);
+            fs::write(typescript.join("package.json"), manifest).unwrap();
+            typescript.join("lib/tsserver.js")
+        };
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let tsserver = install(&repo, "5.8.3");
+        fs::write(&tsserver, "").unwrap();
+        // The rest of an installation that went wrong.
+        install(&package, "5.9.3");
+        let trusted = trust(&package, &[&repo]);
+        let found = trusted.typescript().unwrap();
+        assert_eq!(found.version.as_deref(), Some("5.8.3"));
+        assert_eq!(found.tsserver, Some(tsserver));
+        assert!(!found.is_native() && !found.is_withheld);
+
+        install(&package, "7.1.2");
+        let found = trusted.typescript().unwrap();
+        assert_eq!(found.version.as_deref(), Some("7.1.2"));
+        assert_eq!(found.tsserver, None);
+        assert!(found.is_native() && !found.is_withheld);
+        for (version, is_native) in [("10.0.0-dev.1", true), ("6.9.0", false), ("next", false)] {
+            assert_eq!(is_native_typescript(version), is_native, "{version}");
         }
     }
 }

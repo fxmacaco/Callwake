@@ -13,7 +13,8 @@ use crate::daemon::client::{
 use crate::daemon::logger::default_log_dir;
 use crate::daemon::registry::{
     default_global_config_path, detect_installed_servers, ignored_settings, load_user_config,
-    resolve_in_path, tools_in_use, GlobalConfig, ServerDetection, ToolInUse,
+    preset_by_id, resolve_in_path, tools_in_use, GlobalConfig, ServerDetection, ServerPreset,
+    ToolInUse,
 };
 use crate::daemon::server::{run_foreground_daemon, DaemonConfig};
 use crate::error::Result;
@@ -584,10 +585,11 @@ async fn handle_doctor(args: DoctorArgs) -> Result<()> {
             );
         } else {
             println!(
-                "  [MISSING] {:<28} ({:<21}) -> binary '{}' not found; install: {}",
+                "  [MISSING] {:<28} ({:<21}) -> {} not found; install: {}",
                 srv.preset_id,
                 langs,
-                srv.binary_name,
+                preset_by_id(&srv.preset_id)
+                    .map_or_else(|| srv.binary_name.clone(), ServerPreset::searched_program),
                 srv.install_hint
                     .as_deref()
                     .unwrap_or("see its documentation")

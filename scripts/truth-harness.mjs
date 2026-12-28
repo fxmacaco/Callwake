@@ -7,6 +7,7 @@
 //   node scripts/truth-harness.mjs [--bin <callwake>] [--only rust,typescript,python] [--runs 300]
 //        [--workers 3] [--suite cases,regressions] [--rounds 20] [--match <part of the name
 //        of regressions>] [--path <dir with servers and compilers>]... [--json <file>]
+//        [--typescript-server vtsls|tsc|typescript-language-server]
 //
 // Every run restores the working code and asks about that, then writes an error and asks at once.
 // The channels take turns: `check`, `hook` and the MCP tool. Each worker has its own daemon, so
@@ -34,6 +35,7 @@ const { values: opt } = parseArgs({
     rounds: { type: "string", default: "20" },
     path: { type: "string", multiple: true, default: [] },
     json: { type: "string" },
+    "typescript-server": { type: "string" },
   },
 });
 const RUNS = Number(opt.runs);
@@ -156,9 +158,12 @@ const RUST = {
 
 const TS_USER = 'import { total } from "./price";\n\nexport function sum(items: number[]): number {\n  return items.reduce((all, item) => all + total(item), 0);\n}\n';
 const ts = (body) => ({ "src/cart.ts": `${TS_USER}\n${body}\n` });
+// Otherwise the first one found is used, which depends on the machine.
+const TS_SERVER = opt["typescript-server"] ? { "callwake.toml": `[servers.typescript]\npreset = "${opt["typescript-server"]}"\n` } : {};
 const TYPESCRIPT = {
   tools: { "typescript-language-server": findTsServer(), tsc: findTsc() },
   base: {
+    ...TS_SERVER,
     "package.json": '{ "name": "shop", "private": true }\n',
     // The server may come with another version of TypeScript than `tsc`, and so with another default target.
     "tsconfig.json": '{ "compilerOptions": { "strict": true, "noEmit": true, "target": "es2022", "module": "esnext", "moduleResolution": "bundler", "types": [] }, "include": ["src"] }\n',

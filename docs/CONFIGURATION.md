@@ -121,10 +121,12 @@ This adds the server entry and the following to `~/.claude/settings.json`. `--dr
 
 | Language | Servers, in order of preference | Workspace root |
 | --- | --- | --- |
-| TypeScript, JavaScript | `vtsls`, `typescript-language-server` | `tsconfig.json`, `jsconfig.json`, `package.json` |
+| TypeScript, JavaScript | `vtsls`, `tsc`, `typescript-language-server` | `tsconfig.json`, `jsconfig.json`, `package.json` |
 | Python | `basedpyright`, `pyright` | `pyproject.toml`, `pyrightconfig.json` |
 | Rust | `rust-analyzer`, and `cargo` for `check` | `Cargo.toml` |
 | Go | `gopls` | `go.mod` |
+
+`tsc` is a language server since TypeScript 7, and older versions of it are passed over. The version in the `node_modules` of the project decides about the order: `tsc` comes first if it is 7 or later, and last if it is older. `vtsls` brings a TypeScript of its own. `typescript-language-server` needs an installed one before version 7: `npm install -g typescript-language-server typescript@6`.
 
 Callwake looks for a server in this order:
 
@@ -134,7 +136,7 @@ Callwake looks for a server in this order:
 
 A server in a trusted project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `callwake doctor` shows which program runs for each language in the current directory and where it was found, and which servers of an untrusted project are left alone. It also names the `callwake` on your `PATH` and the binary of the running daemon if they are not the one you called.
 
-Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server, and so do the worktrees of a repository. A worktree inside of the main checkout, for example in `worktrees/feature`, is not part of a check of the main checkout. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits, and a TypeScript server also when a `tsconfig.json` or `jsconfig.json` changes.
+Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server, and so do the worktrees of a repository. A worktree inside of the main checkout, for example in `worktrees/feature`, is not part of a check of the main checkout. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits, a TypeScript server also when a `tsconfig.json` or `jsconfig.json` changes, and one for TypeScript, JavaScript or Python when packages are installed or removed.
 
 ### Global configuration
 
@@ -246,6 +248,7 @@ Other reasons for `partial`:
 - A Rust file has no errors, but other files of its package or a dependency do. The compiler may have stopped before it got to the file.
 - No crate of the package contains a Rust file, or a `cfg` leaves it out on this platform.
 - The project has a TypeScript version or a Python environment of its own that was not used, because it is not a [trusted workspace](#trusted-workspaces).
+- The project is trusted, but no installed language server can run its version of TypeScript.
 - The Rust compiler crashes or reports an error without a location, or a build script fails, even if there are other errors.
 - The language server only reports in parts, like TypeScript servers without `tsserver` requests.
 

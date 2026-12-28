@@ -12,14 +12,14 @@ use tokio::io::{
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
-use tokio::time::{sleep, timeout};
+use tokio::time::{sleep, timeout, timeout_at};
 
 use crate::daemon::files::read_text_within;
 use crate::daemon::logger::FileLogger;
 use crate::daemon::registry::ResolvedServer;
-use crate::daemon::root::{leads_off_disk, Language};
+use crate::daemon::root::{is_file_on_disk, is_path_within_root, leads_off_disk, Language};
 use crate::daemon::sync::FileChangeType;
-use crate::daemon::trust::WithheldTools;
+use crate::daemon::trust::{WithheldTools, WorkspaceTrust};
 use crate::error::{CallwakeError, DaemonError, Result, ServerExit};
 use crate::ipc::processes::ProcessTree;
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsStore};
@@ -68,6 +68,10 @@ pub const REFERENCES_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Bounded wait for all other requests.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Time for a server that reports on the configuration of a project after it has loaded it, which
+/// may come a moment after its first answer.
+const CONFIG_REPORT_LIMIT: Duration = Duration::from_millis(500);
 
 /// Silence after which a server counts as hung if nobody has waited for it for longer than those
 /// who gave up on it.
@@ -515,7 +519,7 @@ impl Connection {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, reply) = oneshot::channel();
         self.pending.lock().ok()?.insert(id, tx);
-        self.send(&request_message(id, "shutdown", &Value::Null), None)
+        self.send(&request_message(id, "shutdown", Value::Null), None)
             .ok()?;
         Some(reply)
     }
@@ -627,7 +631,7 @@ impl Connection {
             let silent_since = last_heard.max(asked_at);
             // It may have nothing to say about what it was asked, but it has to reject this.
             let id = connection.next_id.fetch_add(1, Ordering::Relaxed);
-            let _ = connection.enqueue(&request_message(id, BARRIER_REQUEST, &Value::Null), None);
+            let _ = connection.enqueue(&request_message(id, BARRIER_REQUEST, Value::Null), None);
             let probed_at = Instant::now();
             let mut exit = connection.exit.subscribe();
             while connection.heard_at() == last_heard && !connection.is_dead() {
@@ -653,8 +657,13 @@ impl Connection {
     }
 }
 
-fn request_message(id: u64, method: &str, params: &Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+fn request_message(id: u64, method: &str, params: Value) -> Value {
+    let mut message = json!({ "jsonrpc": "2.0", "id": id, "method": method });
+    // JSON-RPC has no null here, and some servers reject it.
+    if !params.is_null() {
+        message["params"] = params;
+    }
+    message
 }
 
 /// A request without a response so far. Dropping it tells the server not to go on with it.
@@ -788,9 +797,12 @@ pub struct LspClient {
     language: Language,
     /// Directory whose files are part of the workspace.
     diagnostics_root: PathBuf,
+    trust: Option<WorkspaceTrust>,
     withheld: Option<WithheldTools>,
-    /// Version that `tsserver` reported, or `None` if it does not tell.
+    /// Version of TypeScript that the server uses, or `None` if it does not tell.
     typescript_version: OnceLock<Option<String>>,
+    /// Until when to wait for reports on the project configurations in these directories.
+    config_reports: Mutex<HashMap<PathBuf, Instant>>,
 }
 
 impl LspClient {
@@ -811,12 +823,13 @@ impl LspClient {
         hang_limit: Duration,
         logger: FileLogger,
     ) -> Result<Self> {
-        let (options, (program, args)) = {
+        let (options, (program, args), withheld) = {
             let server = server.clone();
             tokio::task::spawn_blocking(move || {
                 Ok::<_, CallwakeError>((
                     initialization_options(&server, language)?,
                     server.launch_command(),
+                    server.withheld(),
                 ))
             })
             .await
@@ -954,8 +967,10 @@ impl LspClient {
             logger,
             language,
             diagnostics_root: diagnostics_root.to_path_buf(),
-            withheld: server.withheld.clone(),
+            trust: server.trust.clone(),
+            withheld,
             typescript_version: OnceLock::new(),
+            config_reports: Mutex::default(),
         };
 
         let init_result =
@@ -971,6 +986,10 @@ impl LspClient {
                     other => other,
                 })?;
         client.capabilities = ServerCapabilities::from_initialize_result(&init_result);
+        if client.progress().signal() == ReadinessSignal::OnDemand {
+            let version = init_result["serverInfo"]["version"].as_str();
+            client.typescript_version = OnceLock::from(version.map(str::to_string));
+        }
         client.initialized_at = Instant::now();
         Ok(client)
     }
@@ -1224,7 +1243,7 @@ impl LspClient {
         };
         let exchange = async {
             self.connection
-                .write(&request_message(id, method, &params))
+                .write(&request_message(id, method, params))
                 .await?;
             reply.await.unwrap_or_else(|_| {
                 Err(CallwakeError::Protocol(format!(
@@ -1464,17 +1483,21 @@ impl LspClient {
         Ok(())
     }
 
-    /// Returns why results differ from those of the tools that the project brings along, if the
-    /// user does not trust these.
-    pub(crate) async fn withheld_tools_problem(&self) -> Result<Option<String>> {
-        let Some(withheld) = self.withheld.clone() else {
-            return Ok(None);
-        };
+    /// Returns why results differ from those of the tools that the project brings along.
+    pub(crate) async fn tools_problem(&self) -> Result<Option<String>> {
         let find: Box<dyn FnOnce() -> Option<String> + Send> = match self.language {
-            Language::Python => Box::new(move || python_problem(&withheld)),
+            Language::Python => {
+                let Some(withheld) = self.withheld.clone() else {
+                    return Ok(None);
+                };
+                Box::new(move || python_problem(&withheld))
+            }
             Language::TypeScript | Language::JavaScript => {
-                let used = self.tsserver_version().await?;
-                Box::new(move || typescript_problem(&withheld, used.as_deref()))
+                let Some(trust) = self.trust.clone() else {
+                    return Ok(None);
+                };
+                let used = self.used_typescript().await?;
+                Box::new(move || typescript_problem(&trust.typescript()?, used.as_deref()))
             }
             Language::Rust | Language::Go => return Ok(None),
         };
@@ -1484,7 +1507,7 @@ impl LspClient {
             .map_err(DaemonError::BackgroundTask)?)
     }
 
-    async fn tsserver_version(&self) -> Result<Option<String>> {
+    async fn used_typescript(&self) -> Result<Option<String>> {
         if let Some(version) = self.typescript_version.get() {
             return Ok(version.clone());
         }
@@ -1511,6 +1534,55 @@ impl LspClient {
                 .and_then(|status| status["body"]["version"].as_str().map(str::to_string)),
         };
         Ok(self.typescript_version.get_or_init(|| version).clone())
+    }
+
+    /// Returns an error in the configuration of the project of `uri` that a server has reported on
+    /// its own, which goes on with default options where the compiler alone would fail.
+    pub(crate) async fn published_config_problem(&self, uri: &str) -> Result<Option<String>> {
+        let (file, root) = (uri_to_path(uri)?, self.diagnostics_root.clone());
+        let find = move || {
+            let mut dirs = file.ancestors().skip(1);
+            let has_config = |dir: &Path| {
+                let names = ["tsconfig.json", "jsconfig.json"];
+                names.iter().any(|name| is_file_on_disk(&dir.join(name)))
+            };
+            dirs.by_ref()
+                .take_while(|dir| is_path_within_root(dir, &root))
+                .find(|dir| has_config(dir))
+                .map(Path::to_path_buf)
+        };
+        let config_dir = tokio::task::spawn_blocking(find)
+            .await
+            .map_err(DaemonError::BackgroundTask)?;
+        // The report comes once, and never for projects that are split into several configurations
+        // with names of their own.
+        if let Some(dir) = config_dir {
+            let until = {
+                let mut reports = self
+                    .config_reports
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let limit = Instant::now() + CONFIG_REPORT_LIMIT;
+                *reports.entry(dir.clone()).or_insert(limit)
+            };
+            let mut activity = self.subscribe_activity();
+            loop {
+                activity.borrow_and_update();
+                let has_arrived = self.lock_diagnostics()?.has_config_push(&dir);
+                if has_arrived || Instant::now() >= until || !self.is_alive() {
+                    break;
+                }
+                let _ = timeout_at(until.into(), activity.changed()).await;
+            }
+        }
+        let store = self.lock_diagnostics()?;
+        Ok(store.config_error().map(|error| {
+            let name = error.uri.rsplit('/').next().unwrap_or(&error.uri);
+            match &error.code {
+                Some(code) => format!("{name}: (TS{code}) {}", error.message),
+                None => format!("{name}: {}", error.message),
+            }
+        }))
     }
 
     /// Returns why `tsserver` does not check `uri` like the compiler would, if it knows.
@@ -1654,7 +1726,7 @@ impl LspClient {
         if let Some(reply) = self.connection.request_shutdown() {
             let _ = timeout(LSP_SHUTDOWN_REQUEST_TIMEOUT, reply).await;
             let (written, receipt) = oneshot::channel();
-            let exit = json!({ "jsonrpc": "2.0", "method": "exit", "params": null });
+            let exit = json!({ "jsonrpc": "2.0", "method": "exit" });
             if self.connection.send(&exit, Some(written)).is_ok() {
                 let _ = timeout(LSP_EXIT_NOTIFY_TIMEOUT, receipt).await;
             }
@@ -1846,6 +1918,14 @@ mod tests {
         let mut bad_reader = BufReader::new(oversized.as_bytes());
         let err = read_lsp_frame(&mut bad_reader).await.unwrap_err();
         assert!(matches!(err, CallwakeError::FrameTooLarge { .. }));
+    }
+
+    #[test]
+    fn requests_without_parameters_leave_them_out() {
+        let shutdown = request_message(7, "shutdown", Value::Null);
+        let expected = json!({ "jsonrpc": "2.0", "id": 7, "method": "shutdown" });
+        assert_eq!(shutdown, expected);
+        assert_eq!(request_message(8, "a", json!({}))["params"], json!({}));
     }
 
     #[test]

@@ -16,19 +16,18 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Download and verify mcp-publisher
+        env:
+          # Change both together. The checksum is in registry_<version>_checksums.txt of the release.
+          VERSION: v1.8.47
+          SHA256: 3c85748eb18d1cc31b12c306e50cecf5a5b61eb8e501e57732cea5f361648917
         run: |
           set -euo pipefail
           archive="mcp-publisher_linux_amd64.tar.gz"
-          tag="$(curl --fail --location --silent --show-error --output /dev/null --write-out '%{url_effective}' \
-            https://github.com/modelcontextprotocol/registry/releases/latest)"
-          version="${tag##*/}"
-          base_url="https://github.com/modelcontextprotocol/registry/releases/download/${version}"
-          echo "mcp-publisher ${version}"
-          curl --fail --location --silent --show-error --output "$archive" "$base_url/$archive"
-          curl --fail --location --silent --show-error --output checksums.txt "$base_url/registry_${version#v}_checksums.txt"
-          grep " ${archive}\$" checksums.txt | sha256sum --check --strict -
+          curl --fail --location --silent --show-error --output "$archive" \
+            "https://github.com/modelcontextprotocol/registry/releases/download/${VERSION}/${archive}"
+          echo "${SHA256}  ${archive}" | sha256sum --check --strict -
           tar -xzf "$archive" mcp-publisher
-          rm -f "$archive" checksums.txt
+          rm -f "$archive"
           ./mcp-publisher --version
 
       - name: Validate server.json

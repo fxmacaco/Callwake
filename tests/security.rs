@@ -362,6 +362,27 @@ fn results_without_the_tools_of_the_project_are_not_complete() {
         fs::write(package.join("package.json"), manifest).expect("write manifest");
         expect_status(&cli, "user.ts", problem);
     }
+
+    // Trust does not help if the server uses another version nevertheless.
+    let trusting = Cli::new(&typescript);
+    trusting.trust(typescript.root());
+    let library = package.join("lib");
+    fs::create_dir(&library).expect("create library");
+    fs::write(library.join("tsserver.js"), "").expect("write tsserver.js");
+    for (manifest, problem) in [
+        (r#"{"version":"5.9.2"}"#, None),
+        (
+            r#"{"version":"5.8.3"}"#,
+            Some("TypeScript 5.9.2 was used instead of TypeScript 5.8.3"),
+        ),
+        (
+            r#"{"version":"7.1.2"}"#,
+            Some("instead of TypeScript 7.1.2 of the project, which this language server cannot"),
+        ),
+    ] {
+        fs::write(package.join("package.json"), manifest).expect("write manifest");
+        expect_status(&trusting, "user.ts", problem);
+    }
 }
 
 // --- Environment -------------------------------------------------------------

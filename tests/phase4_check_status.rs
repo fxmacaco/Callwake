@@ -86,6 +86,14 @@ const TESTS: &[(&str, fn())] = &[
         "closed_files_are_read_again_after_an_edit",
         closed_files_are_read_again_after_an_edit,
     ),
+    (
+        "native_typescript_reports_on_files_and_configuration",
+        native_typescript_reports_on_files_and_configuration,
+    ),
+    (
+        "installed_packages_restart_the_server",
+        installed_packages_restart_the_server,
+    ),
     #[cfg(unix)]
     (
         "socket_path_that_is_too_long_is_reported",
@@ -566,6 +574,55 @@ fn edited_tsconfig_restarts_the_server() {
     workspace.write("tsconfig.json", "{ \"extends\": \"./base.json\" }");
     check();
     assert_eq!(workspace.count("initialize"), 2);
+    check();
+    assert_eq!(workspace.count("initialize"), 2);
+}
+
+fn native_typescript_reports_on_files_and_configuration() {
+    let (workspace, bin) = Workspace::native_typescript();
+    workspace.write("a.ts", "export const a = 1;\n");
+    let cli = Cli::new(&workspace);
+    let own_path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::iter::once(bin).chain(std::env::split_paths(&own_path));
+    let path = std::env::join_paths(dirs).expect("join PATH");
+    let check = |code: i32, expected: &str| {
+        let mut command = cli.command(&["check", "a.ts"]);
+        let check = command.env("PATH", &path).output().expect("run check");
+        assert_eq!(check.status.code(), Some(code), "{check:?}");
+        let text = stdout(&check);
+        assert!(text.contains(expected), "{text}");
+    };
+    // It is loading all the time, but whatever it answers is final.
+    check(0, "status: complete");
+    workspace.write("a.ts", "broken\n");
+    check(0, "a.ts is broken");
+    workspace.write("a.ts", "export const a = 1;\n");
+    workspace.write(
+        "tsconfig.json",
+        "{ \"compilerOptions\": { \"strikt\": true } }",
+    );
+    // Of the server that replaces the one with the old configuration.
+    check(3, "tsconfig.json: ");
+    check(3, "Unknown compiler option 'strikt'.");
+    assert_eq!(workspace.count("initialize"), 2);
+}
+
+fn installed_packages_restart_the_server() {
+    let workspace = Workspace::new("analyzes-text");
+    workspace.write("a.ts", "export const a = 1;\n");
+    let cli = Cli::new(&workspace);
+    let check = || {
+        let check = cli.run(&["check", "a.ts"]);
+        assert_eq!(check.status.code(), Some(0), "{check:?}");
+    };
+    check();
+    check();
+    assert_eq!(workspace.count("initialize"), 1);
+    workspace.write("node_modules/dep/index.d.ts", "export {};\n");
+    check();
+    assert_eq!(workspace.count("initialize"), 2);
+    // Its own files do not count.
+    workspace.write("node_modules/dep/cache/a.json", "{}");
     check();
     assert_eq!(workspace.count("initialize"), 2);
 }

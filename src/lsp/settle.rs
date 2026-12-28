@@ -247,7 +247,7 @@ impl LspClient {
                 verdict = Verdict::partial(format!(
                     "the project configuration is not applied as written: {problem}"
                 ));
-            } else if let Some(problem) = self.withheld_tools_problem().await? {
+            } else if let Some(problem) = self.tools_problem().await? {
                 verdict = Verdict::partial(problem);
             }
         }
@@ -259,6 +259,9 @@ impl LspClient {
     async fn config_problem(&self, uri: &str) -> Result<Option<String>> {
         if let Some(problem) = self.progress().config_problem() {
             return Ok(Some(problem.to_string()));
+        }
+        if self.progress().signal() == ReadinessSignal::OnDemand {
+            return self.published_config_problem(uri).await;
         }
         if !self.capabilities().tsserver_requests {
             return Ok(None);
@@ -342,7 +345,9 @@ impl LspClient {
                     ReadinessSignal::SourceScan => true,
                     // TypeScript servers stay silent if a clean document stays clean.
                     ReadinessSignal::ProjectLoad => !published || self.supports_pull_diagnostics(),
-                    ReadinessSignal::ServerStatus | ReadinessSignal::ProgressOnly => false,
+                    ReadinessSignal::ServerStatus
+                    | ReadinessSignal::OnDemand
+                    | ReadinessSignal::ProgressOnly => false,
                 };
                 let observation = Observation {
                     pull,
@@ -393,8 +398,9 @@ impl LspClient {
         if !self.supports_pull_diagnostics() {
             return Ok(PullOutcome::Unavailable);
         }
-        let complete = self.capabilities().tsserver_requests;
-        let pulled = if complete {
+        let is_tsserver = self.capabilities().tsserver_requests;
+        let complete = is_tsserver || self.progress().signal() == ReadinessSignal::OnDemand;
+        let pulled = if is_tsserver {
             self.pull_tsserver_diagnostics(uri).await
         } else {
             self.pull_diagnostics(uri).await

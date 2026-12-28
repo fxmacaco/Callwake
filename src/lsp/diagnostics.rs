@@ -435,6 +435,26 @@ impl DiagnosticsStore {
         }
     }
 
+    /// Returns true if the server has pushed anything about a JSON file in `dir`. A TypeScript
+    /// server does so for the configuration of a project, even if nothing is wrong with it.
+    pub fn has_config_push(&self, dir: &Path) -> bool {
+        let mut configs = self.config_pushes();
+        configs.any(|(uri, _)| uri_to_path(uri).is_ok_and(|path| path.parent() == Some(dir)))
+    }
+
+    /// Returns the first pushed error in a JSON file.
+    pub fn config_error(&self) -> Option<&DiagnosticItem> {
+        self.config_pushes()
+            .flat_map(|(_, entry)| &entry.push_items)
+            .filter(|item| item.severity == DiagnosticSeverity::Error)
+            .min_by(|a, b| (&a.uri, a.range, &a.message).cmp(&(&b.uri, b.range, &b.message)))
+    }
+
+    fn config_pushes(&self) -> impl Iterator<Item = (&String, &UriDiagnosticsEntry)> {
+        let entries = self.by_uri.iter();
+        entries.filter(|(uri, entry)| entry.push_revision > 0 && uri.ends_with(".json"))
+    }
+
     /// Returns the pushed errors in files that `target` leaves out, sorted by location.
     /// Includes dependencies outside the workspace, whose errors stop a compiler as well.
     pub fn errors_outside(&self, target: QueryTarget<'_>) -> Vec<&DiagnosticItem> {

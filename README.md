@@ -109,10 +109,12 @@ There is no telemetry. Calls are recorded locally in JSON, and the dashboard bin
 
 | Language | Servers, in order of preference |
 | --- | --- |
-| TypeScript, JavaScript | `vtsls`, `typescript-language-server` |
+| TypeScript, JavaScript | `vtsls`, `tsc` of TypeScript 7, `typescript-language-server` |
 | Python | `basedpyright`, `pyright` |
 | Rust | `rust-analyzer`, and `cargo` for `check` |
 | Go | `gopls` |
+
+If a project uses TypeScript 7, `tsc` is asked first, because the other two cannot run that version.
 
 Callwake uses the servers on your `PATH`. Those that come with a project (`.venv`, `node_modules/.bin`) only run once you have added it to [`trusted_workspaces`](docs/CONFIGURATION.md#trusted-workspaces), because a repository could ship anything under these names.
 

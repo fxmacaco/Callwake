@@ -1,5 +1,6 @@
-//! Keeps language servers from running programs of a project that the user does not trust, and
-//! tells when their results differ because of that.
+//! Chooses the compiler and interpreter that language servers use, so that none of them runs
+//! programs of a project that the user does not trust, and tells when results differ from those of
+//! the project's own tools.
 
 use std::env;
 use std::fs;
@@ -9,7 +10,9 @@ use serde_json::{json, Value};
 
 use crate::daemon::registry::{find_executable_in_dir, ResolvedServer};
 use crate::daemon::root::Language;
-use crate::daemon::trust::{ProjectTypeScript, WithheldTools};
+use crate::daemon::trust::{
+    is_native_typescript, ProjectTypeScript, WithheldTools, WorkspaceTrust,
+};
 use crate::error::{CallwakeError, Result};
 use crate::lsp::client::default_initialization_options;
 use crate::lsp::uri::{display_path, strip_windows_verbatim_prefix};
@@ -23,40 +26,49 @@ const PYTHONS: &[&str] = if cfg!(windows) {
 
 /// Returns the `initializationOptions` for `server`.
 ///
-/// By default, TypeScript servers load the compiler of the project, and basedpyright starts the
-/// interpreter in its virtual environment.
+/// By default, TypeScript servers load the compiler of the project, if they find it, and
+/// basedpyright starts the interpreter in its virtual environment.
 pub fn initialization_options(server: &ResolvedServer, language: Language) -> Result<Value> {
     let mut options = default_initialization_options(language);
-    let Some(withheld) = &server.withheld else {
-        return Ok(options);
-    };
+    let withheld = server.withheld();
     match language {
         Language::TypeScript | Language::JavaScript => {
-            let typescript = withheld.typescript();
-            let is_withheld = matches!(typescript, Some(ProjectTypeScript::Withheld(_)));
-            options["vtsls"]["autoUseWorkspaceTsdk"] =
-                json!(!withheld.includes_root() && !is_withheld);
+            let typescript = server.trust.as_ref().and_then(WorkspaceTrust::typescript);
+            let is_withheld = typescript.as_ref().is_some_and(|found| found.is_withheld);
+            let includes_root = withheld.as_ref().is_some_and(WithheldTools::includes_root);
+            let tsserver = typescript.and_then(|found| found.tsserver);
+            options["vtsls"]["autoUseWorkspaceTsdk"] = json!(!includes_root && !is_withheld);
+            // By itself, it only looks into the directory that it is started for, and not into
+            // those around it, where most repositories with several packages have their compiler.
+            if let Some(library) = tsserver.as_deref().and_then(Path::parent) {
+                options["vtsls"]["typescript"] = json!({ "globalTsdk": display_path(library) });
+            }
             // This server searches for a compiler up to the root of the file system.
             if server.known_preset_id() == Some("typescript-language-server") {
-                let tsserver = match typescript {
-                    Some(ProjectTypeScript::Allowed(tsserver)) => Some(tsserver),
-                    _ => find_tsserver(server),
-                };
-                let tsserver = tsserver.ok_or_else(|| {
-                    CallwakeError::Config(format!(
-                        "typescript-language-server has no TypeScript of its own at {} and would \
-                         run any that it finds in or above the project; run \
-                         'npm install -g typescript' or add the project to trusted_workspaces",
+                let tsserver = tsserver.or_else(|| find_tsserver(server));
+                if tsserver.is_none() && withheld.is_some() {
+                    return Err(CallwakeError::Config(format!(
+                        "typescript-language-server has no TypeScript that it can use at {} and \
+                         would run any that it finds in or above the project; run \
+                         'npm install -g @vtsls/language-server', which brings its own, or add \
+                         the project to trusted_workspaces",
                         display_path(&server.executable)
-                    ))
-                })?;
-                options["tsserver"] = json!({ "path": display_path(&tsserver) });
+                    )));
+                }
+                if let Some(tsserver) = tsserver {
+                    options["tsserver"] = json!({ "path": display_path(&tsserver) });
+                }
             }
         }
-        Language::Python if withheld.includes_root() || withheld.python_environment().is_some() => {
-            options["python"]["pythonPath"] = json!(python_path(server));
+        Language::Python => {
+            let is_restricted = withheld.is_some_and(|withheld| {
+                withheld.includes_root() || withheld.python_environment().is_some()
+            });
+            if is_restricted {
+                options["python"]["pythonPath"] = json!(python_path(server));
+            }
         }
-        Language::Python | Language::Rust | Language::Go => {}
+        Language::Rust | Language::Go => {}
     }
     Ok(options)
 }
@@ -110,17 +122,30 @@ pub fn python_problem(withheld: &WithheldTools) -> Option<String> {
     ))
 }
 
-/// Returns why results of TypeScript `used` are not those of the version of the project. The
-/// used version may be unknown.
-pub fn typescript_problem(withheld: &WithheldTools, used: Option<&str>) -> Option<String> {
-    let expected = withheld.typescript_version()?;
-    if used == Some(expected.as_str()) {
+/// Returns why results of TypeScript `used` are not those of `expected`, the version of the
+/// project. The used version may be unknown.
+pub fn typescript_problem(expected: &ProjectTypeScript, used: Option<&str>) -> Option<String> {
+    let version = expected.version.as_deref();
+    let is_same = match (used, version) {
+        (Some(used), Some(version)) => used == version,
+        // Whatever it is, the server has loaded it.
+        _ => !expected.is_withheld,
+    };
+    if is_same {
         return None;
     }
-    let used = used.unwrap_or("of unknown version");
+    let reason = match (expected.is_native(), used.is_some_and(is_native_typescript)) {
+        _ if expected.is_withheld => ", because the project is not in trusted_workspaces",
+        (true, false) => ", which this language server cannot run",
+        (false, true) => {
+            ", because no server for that version is installed; run \
+             'npm install -g @vtsls/language-server'"
+        }
+        _ => "",
+    };
+    let [used, version] = [used, version].map(|version| version.unwrap_or("of unknown version"));
     Some(format!(
-        "TypeScript {used} was used instead of TypeScript {expected} of the project, because the \
-         project is not in trusted_workspaces"
+        "TypeScript {used} was used instead of TypeScript {version} of the project{reason}"
     ))
 }
 
@@ -128,7 +153,6 @@ pub fn typescript_problem(withheld: &WithheldTools, used: Option<&str>) -> Optio
 mod tests {
     use super::*;
     use crate::daemon::registry::{GlobalConfig, ResolutionSource};
-    use crate::daemon::trust::WorkspaceTrust;
 
     /// A repository with a package, and a server that is installed outside of it.
     struct Fixture {
@@ -174,7 +198,7 @@ mod tests {
                 source: ResolutionSource::SystemPath,
                 path_env: Some(self.bin.clone().into_os_string()),
                 environment: Vec::new(),
-                withheld: WorkspaceTrust::new(&self.package, &global).withheld(),
+                trust: Some(WorkspaceTrust::new(&self.package, &global)),
             };
             initialization_options(&server, language)
         }
@@ -206,6 +230,66 @@ mod tests {
         assert_eq!(auto_use(None), false);
     }
 
+    /// `vtsls` does not look for it above the directory that it is started for.
+    #[test]
+    fn vtsls_is_told_about_the_compiler_of_the_repository() {
+        let fixture = Fixture::new();
+        let library = |trusted| {
+            let options = fixture.options("vtsls", Language::TypeScript, trusted);
+            options.unwrap()["vtsls"]["typescript"]["globalTsdk"].clone()
+        };
+        let tsserver = install_typescript(&fixture.repo);
+        let expected = display_path(tsserver.parent().unwrap());
+        assert_eq!(library(Some(&fixture.repo)), expected);
+        assert_eq!(library(Some(&fixture.package)), Value::Null);
+        assert_eq!(library(None), Value::Null);
+    }
+
+    #[test]
+    fn results_of_another_typescript_version_are_not_taken_for_those_of_the_project() {
+        let problem = |expected: Option<&str>, is_withheld, used| {
+            let expected = ProjectTypeScript {
+                version: expected.map(str::to_string),
+                tsserver: None,
+                is_withheld,
+            };
+            typescript_problem(&expected, used)
+        };
+        for is_withheld in [true, false] {
+            assert_eq!(problem(Some("5.9.3"), is_withheld, Some("5.9.3")), None);
+        }
+        for (expected, is_withheld, used, reason) in [
+            (Some("5.8.3"), true, Some("5.9.3"), "trusted_workspaces"),
+            (
+                None,
+                true,
+                Some("5.9.3"),
+                "TypeScript of unknown version of",
+            ),
+            (
+                Some("5.8.3"),
+                true,
+                None,
+                "TypeScript of unknown version was",
+            ),
+            (Some("7.1.2"), true, Some("5.9.3"), "trusted_workspaces"),
+            (Some("7.1.2"), false, Some("5.9.3"), "cannot run"),
+            (
+                Some("5.8.3"),
+                false,
+                Some("7.1.2"),
+                "@vtsls/language-server",
+            ),
+            (Some("5.8.3"), false, Some("5.9.3"), "of the project"),
+        ] {
+            let found = problem(expected, is_withheld, used).unwrap();
+            assert!(found.contains(reason), "{found}");
+        }
+        // Not known to differ.
+        assert_eq!(problem(None, false, Some("5.9.3")), None);
+        assert_eq!(problem(Some("5.9.3"), false, None), None);
+    }
+
     #[test]
     fn typescript_language_server_never_searches_for_a_compiler_itself() {
         let id = "typescript-language-server";
@@ -215,7 +299,7 @@ mod tests {
         // It would search up to the root of the file system.
         for trusted in [None, package] {
             let err = options(trusted).unwrap_err().to_string();
-            assert!(err.contains("no TypeScript of its own"), "{err}");
+            assert!(err.contains("no TypeScript that it can use"), "{err}");
         }
         install_typescript(&fixture.repo);
         for trusted in [None, package] {
