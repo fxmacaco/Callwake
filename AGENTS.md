@@ -26,6 +26,7 @@ Callwake is one Rust binary that keeps language servers running between calls. I
 | `src/install/`, `src/update.rs` | MCP client setup, self-update |
 | `src/error.rs` | `CallwakeError` and `DaemonError` |
 | `tests/` | End-to-end suites; `tests/support/` contains a scripted language server. `security.rs` and `repository_policy.rs` prove `docs/SECURITY.md` |
+| `bench/video/` | Measures and draws the comparison video of the README |
 | `docs/` | User documentation: configuration, security model, benchmarks |
 | `scripts/` | `truth-harness.mjs`, `bench-v070.mjs` and `verify-gopls.mjs`, for Node.js without packages |
 | `build.rs` | Embeds `assets/callwake.ico` into Windows binaries |

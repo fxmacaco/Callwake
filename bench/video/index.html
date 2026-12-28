@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Callwake, the same questions with fewer tokens</title>
+<!-- `render(t)` draws the moment `t` in seconds, so every frame can be captured on its own.
+     Opened in a browser, it plays in a loop. `render.py` puts the numbers of `data.json` in. -->
+<style>
+@font-face { font-family: "Inter"; font-weight: 100 900; src: url(../../site/fonts/inter-latin.woff2) format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-weight: 400 800; src: url(../../site/fonts/jetbrains-mono-latin.woff2) format("woff2"); }
+:root { --navy: #080026; --surface: #120A3A; --line: #2C2557; --text: #FEFCED; --second: #ABA8C4; --cyan: #08F9F8; --violet: #798EFC; --coral: #FF6B7D; }
+* { box-sizing: border-box; margin: 0; }
+body { background: var(--navy); overflow: hidden; }
+#stage { position: relative; width: 960px; height: 540px; overflow: hidden; background: var(--navy); color: var(--text); font-family: "Inter", sans-serif; font-variant-numeric: tabular-nums; }
+#stage > *, .row > *, #end > * { position: absolute; white-space: nowrap; }
+.mono { font-family: "JetBrains Mono", monospace; font-weight: 500; }
+#question { left: 36px; top: 19px; font-size: 31px; font-weight: 750; letter-spacing: -.02em; }
+#repo { right: 36px; top: 27px; font-size: 17px; color: var(--second); }
+.row { left: 0; width: 960px; height: 233px; border-top: 1px solid var(--line); }
+#a { top: 74px; } #b { top: 307px; background: var(--surface); }
+.command { left: 36px; top: 20px; font-size: 18px; }
+.command i { font-style: normal; color: var(--second); } .command b { font-weight: 700; }
+#a .command b { color: var(--coral); } #b .command b { color: var(--cyan); }
+.state { top: 21px; font-size: 16px; color: var(--second); }
+.value { left: 32px; top: 36px; font-size: 108px; font-weight: 800; letter-spacing: -.055em; line-height: 1.12; }
+.value small { font-size: 30px; font-weight: 700; letter-spacing: -.02em; margin-left: 16px; }
+#a .value { color: var(--coral); }
+.note { left: 36px; top: 171px; font-size: 17px; color: var(--text); }
+.track { left: 36px; top: 211px; height: 2px; background: var(--line); }
+.bar { left: 36px; top: 207px; height: 10px; }
+#a .bar { background: var(--coral); } #b .bar { background: linear-gradient(var(--cyan) 0 3px, transparent 3px 4px, var(--violet) 4px 6px, transparent 6px 7px, var(--cyan) 7px); }
+#cursor { top: 194px; width: 34px; height: 34px; }
+#panel { top: 0; height: 540px; background: var(--cyan); color: var(--navy); overflow: hidden; }
+#panel div { position: absolute; left: 26px; white-space: nowrap; font-weight: 850; letter-spacing: -.05em; }
+#times { top: 180px; font-size: 102px; line-height: 1; } #what { top: 284px; font-size: 53px; line-height: .98; }
+#end { inset: 0; color: var(--navy); }
+#end .big { left: 30px; top: 6px; font-size: 212px; font-weight: 850; letter-spacing: -.065em; line-height: 1.1; }
+#end .fewer { left: 588px; top: 73px; font-size: 76px; font-weight: 850; letter-spacing: -.05em; line-height: .95; }
+#end .box { left: 36px; height: 62px; background: var(--navy); }
+#end .in { font-size: 34px; font-weight: 800; letter-spacing: -.035em; line-height: 62px; }
+#end .in span { font-size: 19px; font-weight: 600; letter-spacing: -.01em; margin-left: 10px; }
+#end .faster { left: 36px; top: 412px; font-size: 25px; font-weight: 700; letter-spacing: -.02em; }
+#end .mark { left: 36px; top: 466px; width: 48px; height: 48px; border-radius: 11px; background: var(--navy); padding: 7px; }
+#end .name { left: 96px; top: 470px; font-size: 32px; font-weight: 800; letter-spacing: -.035em; }
+#end .source { right: 36px; top: 482px; font-size: 16px; font-weight: 600; }
+</style>
+<div id="stage">
+  <div id="question"></div><div id="repo" class="mono"></div>
+  <div class="row" id="a"><div class="command mono"></div><div class="state mono"></div><div class="value"></div><div class="note mono"></div><div class="track"></div><div class="bar"></div></div>
+  <div class="row" id="b"><div class="command mono"></div><div class="state mono"></div><div class="value"></div><div class="note mono"></div><div class="track"></div><div class="bar"></div>
+    <svg id="cursor" viewBox="44 3.5 20 18"><polygon points="62.5,4.82 44.87,12.21 53.47,12.76 55.01,20.43" fill="#FEFCED" transform="rotate(41 54 12.5)"/></svg></div>
+  <div id="panel"><div id="times"></div><div id="what"></div></div>
+  <div id="end">
+    <div class="big"></div><div class="fewer">FEWER<br>TOKENS</div>
+    <div class="box" id="short" style="top:250px"></div><div class="in" id="short-text" style="top:250px"></div>
+    <div class="box" id="long" style="top:326px"></div><div class="in" id="long-text" style="top:326px;left:54px;color:var(--cyan)"></div>
+    <div class="faster"></div>
+    <svg class="mark" viewBox="0 0 64 64"><path d="M1.54,27.85 C9.56,31.87 18.92,29.75 26.91,26.79 C35.51,23.40 43.57,18.47 51.48,13.78 C45.09,18.44 38.93,23.40 32.20,27.59 C23.47,33.05 8.03,40.33 1.54,27.85Z" fill="#08F9F8"/><path d="M1.54,35.67 C10.03,42.80 21.50,37.86 29.56,32.66 C37.54,27.37 44.58,20.64 51.85,14.45 C42.97,23.71 35.03,34.27 24.27,41.55 C15.34,47.61 5.46,47.48 1.54,35.67Z" fill="#798EFC"/><path d="M1.50,45.59 C8.96,55.39 21.38,49.49 28.60,42.80 C37.80,34.63 44.58,24.11 52.51,14.81 C44.63,26.91 38.51,40.40 28.60,51.02 C19.01,61.77 3.75,63.50 1.50,45.59Z" fill="#08F9F8"/><polygon points="62.50,4.82 44.87,12.21 53.47,12.76 55.01,20.43" fill="#FEFCED"/></svg>
+    <div class="name">Callwake</div><div class="source mono">fastapi and hono, counted with o200k_base</div>
+  </div>
+</div>
+<script>
+const $ = (selector) => document.querySelector(selector);
+const clamp = (x) => Math.min(1, Math.max(0, x));
+const phase = (t, from, to) => clamp((t - from) / (to - from));
+const ease = (x) => 1 - (1 - x) ** 4;
+const inOut = (x) => (x < .5 ? 4 * x ** 3 : 1 - (2 - 2 * x) ** 3 / 2);
+const count = (n) => Math.round(n).toLocaleString("en-US");
+const PANEL = 330, END = 14.0, DURATION = 18.6;
+let scenes, sum;
+
+function setup(data) {
+  const { file, references: refs, check } = data;
+  scenes = [
+    { from: 0, start: .6, rate: 2400, forward: [2.0, 3.9], panel: 1.7, until: 5.0, unit: "tokens", what: "FEWER<br>TOKENS",
+      question: "What is in this file?", repo: "fastapi/fastapi", a: file.without, b: file.with, format: count,
+      commandA: "<b>cat</b> fastapi/applications.py", commandB: "<b>callwake</b> outline fastapi/applications.py",
+      noteA: "the whole file", noteB: "every class and function, with its lines" },
+    { from: 5.3, start: 5.9, rate: 900, forward: [6.95, 8.3], panel: 6.75, until: 9.7, unit: "tokens", what: "FEWER<br>TOKENS",
+      question: "Who uses “match”?", repo: "honojs/hono", a: refs.without, b: refs.with, format: count,
+      commandA: "<b>git grep</b> -nw match -- src", commandB: "<b>callwake</b> impact src/router.ts match",
+      noteA: `${refs.text_matches} lines with the word, in ${refs.text_match_files} files`, noteB: `the ${refs.references} real uses, in ${refs.reference_files} files` },
+    { from: 10.0, start: 10.6, rate: 1, panel: 11.7, until: 13.7, unit: "s", what: "FASTER",
+      question: "Did my edit break it?", repo: "fastapi/fastapi", a: check.without, b: check.with, format: (n) => n.toFixed(2),
+      commandA: "<b>pyright</b> fastapi/applications.py", commandB: "<b>callwake</b> check fastapi/applications.py",
+      noteA: `${check.findings} findings`, noteB: `the same ${check.findings} findings, warm daemon` },
+  ];
+  sum = { a: file.without + refs.without, b: file.with + refs.with, faster: check.without / check.with };
+}
+
+function render(t) {
+  t %= DURATION;
+  // The end card slides away and uncovers the first question again.
+  const scene = t >= DURATION - .3 ? scenes[0] : scenes.findLast((s) => t >= s.from);
+  const time = t >= DURATION - .3 ? 0 : t;
+  drawScene(scene, time);
+
+  // The panel comes from the right, covers everything, and leaves to the left.
+  let left = 960, right = 960;
+  if (time >= scene.panel) left = 960 - PANEL * ease(phase(time, scene.panel, scene.panel + .35));
+  if (time >= scene.until) left = (960 - PANEL) * (1 - inOut(phase(time, scene.until, scene.until + .3)));
+  for (const s of [scenes[1], scenes[2], { from: DURATION - .3 }]) {
+    if (t >= s.from && t < s.from + .3) { left = 0; right = 960 * (1 - inOut(phase(t, s.from, s.from + .3))); }
+  }
+  const ended = t >= END && t < DURATION;
+  if (ended && t < DURATION - .3) left = 0;
+  Object.assign($("#panel").style, { left: `${left}px`, width: `${Math.max(0, right - left)}px` });
+  const text = t >= scene.panel && t < scene.until + .12 && time === t;
+  $("#times").style.opacity = $("#what").style.opacity = text ? 1 : 0;
+  $("#end").style.clipPath = `inset(0 ${960 - right}px 0 0)`;
+  $("#end").style.display = ended ? "" : "none";
+  if (ended) drawEnd(t);
+}
+
+function drawScene(s, t) {
+  const same = Math.max(0, t - s.start) * s.rate;
+  let a = Math.min(s.a, same);
+  if (s.forward && t > s.forward[0]) {
+    const from = (s.forward[0] - s.start) * s.rate;
+    a = from + (s.a - from) * inOut(phase(t, ...s.forward));
+  }
+  const b = Math.min(s.b, same);
+  const width = 888 - (t >= s.panel ? (PANEL) * ease(phase(t, s.panel, s.panel + .35)) : 0);
+  $("#question").textContent = s.question;
+  $("#repo").textContent = t < s.panel ? s.repo : "";
+  for (const [id, value, final, command, note] of [["#a", a, s.a, s.commandA, s.noteA], ["#b", b, s.b, s.commandB, s.noteB]]) {
+    const row = $(id), done = value >= final, part = (selector) => row.querySelector(selector);
+    part(".command").innerHTML = `<i>$</i> ${command}`;
+    part(".value").innerHTML = `${s.format(value)}<small>${s.unit}</small>`;
+    part(".value").style.color = id === "#b" ? (done ? "var(--cyan)" : "var(--text)") : "";
+    part(".note").textContent = done ? note : "";
+    const forward = id === "#a" && s.forward && t > s.forward[0] && !done;
+    part(".state").textContent = forward ? "fast-forward ▸▸" : done && t < s.panel ? "done" : "";
+    part(".state").style.left = ""; part(".state").style.right = `${960 - 36 - width}px`;
+    part(".state").style.color = forward ? "var(--violet)" : done ? "var(--cyan)" : "";
+    if (forward) part(".state").style.top = "172px"; else part(".state").style.top = "";
+    part(".track").style.width = `${width}px`;
+    part(".bar").style.width = `${width * value / s.a}px`;
+  }
+  $("#cursor").style.left = `${36 + width * b / s.a - 8}px`;
+  $("#times").textContent = `${(a / s.b).toFixed(1)}×`;
+  $("#what").innerHTML = s.what;
+}
+
+function drawEnd(t) {
+  const grow = inOut(phase(t, END + .25, END + 1.5));
+  const shown = Math.max(sum.b, sum.a * grow);
+  $("#end .big").textContent = `${(shown / sum.b).toFixed(1)}×`;
+  const scale = 888 / sum.a;
+  $("#short").style.width = `${sum.b * scale}px`;
+  $("#short-text").style.left = `${36 + sum.b * scale + 16}px`;
+  $("#short-text").innerHTML = `${count(sum.b)}<span>tokens with Callwake</span>`;
+  $("#long").style.width = `${shown * scale}px`;
+  $("#long-text").innerHTML = `${count(shown)}<span>tokens without, for the same two questions</span>`;
+  $("#long-text").style.clipPath = `inset(0 calc(100% - ${Math.max(0, shown * scale - 26)}px) 0 0)`;
+  $(".faster").textContent = `And the check after an edit is ${sum.faster.toFixed(1)}× faster.`;
+  $(".faster").style.opacity = ease(phase(t, END + 1.6, END + 1.9));
+}
+
+window.setup = setup; window.render = render; window.DURATION = DURATION;
+if (location.protocol !== "file:" || !navigator.webdriver) {
+  fetch("data.json").then((answer) => answer.json()).then((data) => {
+    setup(data);
+    requestAnimationFrame(function next(now) { render(now / 1000); requestAnimationFrame(next); });
+  });
+}
+</script>
+</html>

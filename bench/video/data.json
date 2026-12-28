@@ -1,0 +1,56 @@
+{
+  "file": {
+    "without": 37399,
+    "with": 2042,
+    "definitions": 28
+  },
+  "references": {
+    "without": 11115,
+    "with": 573,
+    "text_matches": 432,
+    "text_match_files": 63,
+    "references": 16,
+    "reference_files": 12
+  },
+  "check": {
+    "without": 1.607,
+    "with": 0.548,
+    "findings": 167,
+    "samples": {
+      "without": [
+        1.643,
+        1.607,
+        1.652,
+        1.659,
+        1.58,
+        1.601,
+        1.583,
+        1.591,
+        1.634
+      ],
+      "with": [
+        0.581,
+        0.601,
+        0.562,
+        0.542,
+        0.528,
+        0.548,
+        0.52,
+        0.517,
+        0.558
+      ]
+    }
+  },
+  "setup": {
+    "date": "2026-12-28",
+    "callwake": "callwake 0.7.2",
+    "pyright": "basedpyright 1.40.3",
+    "system": "Windows-11-10.0.26300-SP0",
+    "logical_cpus": 12,
+    "encoding": "o200k_base",
+    "commits": {
+      "fastapi": "1144dfe85ab9b97d902588e1da50099c620b9a8a",
+      "hono": "4e045df87f25992af6ec0be559f1e372ca10a382"
+    }
+  }
+}

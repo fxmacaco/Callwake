@@ -17,6 +17,28 @@ The Rust numbers for `check` no longer apply since the development version after
 
 These are medians, and include starting the process. With the same flags, Callwake adds between 0.16 and 0.2 s to Cargo. A plain `cargo check` takes less because it leaves out tests, examples and benchmarks. The second column was run with `--keep-going --message-format=json`, as Callwake does.
 
+## The comparison in the README
+
+The video and the table in the README show the current version on 2026-12-28, on Windows 11 with 12 logical CPUs. [`bench/video/data.json`](../bench/video/data.json) has all samples. Both repositories are at the commits listed below, and tokens are counted with the `o200k_base` encoding.
+
+| Repository | Without Callwake | With Callwake | |
+| --- | ---: | ---: | ---: |
+| fastapi | `cat fastapi/applications.py`: 37,399 tokens | `callwake outline fastapi/applications.py`: 2,042 tokens | 18.3× fewer |
+| hono | `git grep -nw match -- src`: 11,115 tokens | `callwake impact src/router.ts match`: 573 tokens | 19.4× fewer |
+| Both | 48,514 tokens | 2,615 tokens | 18.6× fewer |
+| fastapi | `pyright fastapi/applications.py`: 1.61 s | `callwake check fastapi/applications.py`: 0.55 s | 2.9× faster |
+
+- `outline` lists every class and function with its lines, but not their code, and leaves out the innermost variables of this file. To change a function, an agent still has to read that part.
+- `git grep` finds 432 lines with the word in 63 files. `impact` lists all 16 references to this one method, in 12 files. The gain is smaller for names that are rare.
+- The times are medians of 9 runs, each after an edit. Both sides report the same 167 findings for the same file. `pyright` starts anew each time, while the daemon was already running with the project loaded. `pyright` was basedpyright 1.40.3.
+- These are three questions and not the cost of a whole task, which also contains the prompt, the edits and the replies.
+
+```bash
+pip install tiktoken playwright imageio-ffmpeg
+python bench/video/measure.py --repos /path/to/repos    # writes data.json
+python bench/video/render.py                            # draws the video from it
+```
+
 ## Setup
 
 | | |

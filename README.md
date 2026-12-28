@@ -8,6 +8,8 @@ Which files call this function? Where is its return type defined? Callwake keeps
 
 The dashboard shows daemon status while it discovers installed language servers in the background. The CLI command is `callwake`.
 
+<a href="site/media/callwake-comparison.mp4"><img src="site/media/callwake-comparison.gif" width="100%" alt="Two questions about fastapi and hono take 48,514 tokens with cat and git grep, and 2,615 with Callwake: 18.6× fewer. The check after an edit takes 1.61 s with pyright and 0.55 s with Callwake."></a>
+
 ## Install Callwake
 
 From the root of this checkout, run the following commands to build Callwake and see which language servers it finds.
@@ -20,6 +22,14 @@ callwake doctor
 To update Callwake, reinstall from your updated checkout with the same Cargo command.
 
 ## Measure performance
+
+| Question | Without Callwake | With Callwake | |
+| --- | ---: | ---: | ---: |
+| What is in this file? | 37,399 tokens (`cat`) | **2,042 tokens** (`outline`) | 18.3× fewer |
+| Who uses `match`? | 11,115 tokens (`git grep`) | **573 tokens** (`impact`) | 19.4× fewer |
+| Did my edit break this file? | 1.61 s (`pyright`) | **0.55 s** (`check`) | 2.9× faster |
+
+Measured on fastapi and hono with a warm daemon. [How, and what the numbers leave out](docs/BENCHMARKS.md#the-comparison-in-the-readme).
 
 Run `callwake bench` in your project to compare your checker with a warm daemon. When comparing times, check the scope of each result: a single-file diagnostic and a whole-project check cover different work. See [benchmark methodology](docs/BENCHMARKS.md) for example commands.
 
