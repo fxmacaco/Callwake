@@ -12,16 +12,21 @@ The dashboard shows daemon status while it discovers installed language servers 
 
 ## Install Callwake
 
-From the root of this checkout, run the following commands to build Callwake and see which language servers it finds.
+On Windows, in PowerShell:
 
-```bash
-cargo install --path . --locked
-callwake doctor
+```powershell
+irm https://raw.githubusercontent.com/fxmacaco/callwake/main/install.ps1 | iex
 ```
 
-To update Callwake, reinstall from your updated checkout with the same Cargo command.
+On macOS and Linux:
 
-The [releases](https://github.com/fxmacaco/callwake/releases) have binaries for Windows, macOS and Linux, on x86-64 and ARM.
+```bash
+curl -fsSL https://raw.githubusercontent.com/fxmacaco/callwake/main/install.sh | sh
+```
+
+Both download the binary of the latest [release](https://github.com/fxmacaco/callwake/releases) for x86-64 or ARM and verify its checksum. Then run `callwake doctor` to see which language servers it finds, and `callwake update` for later versions.
+
+To build Callwake yourself, run `cargo install --path . --locked` in a checkout, and again after updating it.
 
 ## Measure performance
 
@@ -80,7 +85,7 @@ callwake outline src/router.ts
 | `callwake bench` | Compare your own checker with a warm daemon |
 | `callwake stats` | Time and token totals in the terminal |
 | `callwake ui` | The same totals in a local dashboard (`127.0.0.1:4747`) |
-| `callwake update` | Query the `fxmacaco/callwake` release channel with `--check`. Running the command without this flag replaces the local build once there is a public release |
+| `callwake update` | Install the latest release, or only look for one with `--check` |
 
 ### What a result covers
 

@@ -125,7 +125,7 @@ Callwake sends no telemetry. Only `update`, `doctor` and `ui` connect to a serve
 | Workflows only use actions pinned to a commit. | `actions_are_pinned_to_commits` |
 | CI checks all dependencies for known vulnerabilities in a job of its own, and accepts only exceptions with a documented reason. | `dependencies_are_audited_in_a_job_of_their_own` |
 
-`SHA256SUMS.txt` comes from the same release as the archives. It detects a damaged or altered download, but not a release that somebody else published. The attestation does: it is signed for the workflow, repository and tag that built the file. GitHub only offers attestations for public repositories, so releases made while this one is private have none. `callwake update` does not check attestations. You can, with the [GitHub CLI](https://cli.github.com/):
+`SHA256SUMS.txt` comes from the same release as the archives. It detects a damaged or altered download, but not a release that somebody else published. The attestation does: it is signed for the workflow, repository and tag that built the file. Version 0.8.0 has none, because the repository was still private and GitHub only offers attestations for public ones. `callwake update` does not check attestations. You can, with the [GitHub CLI](https://cli.github.com/):
 
 ```bash
 gh attestation verify callwake-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz \
