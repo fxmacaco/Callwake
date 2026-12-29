@@ -298,10 +298,9 @@ fn describe(need: &Need) -> String {
     let state = match &need.state {
         State::Ready { server, path } => format!("{server} -> {}", display_path(path)),
         State::Missing { preset, .. } => format!("no language server ({} is missing)", preset.id),
-        State::Untrusted => format!(
-            "not checked, because {} is not in trusted_workspaces",
-            display_path(&need.root)
-        ),
+        State::Untrusted => {
+            "installed, but not used for projects that are not in trusted_workspaces".to_string()
+        }
         State::Broken(problem) => format!("{problem} (in {})", display_path(&need.root)),
     };
     format!(

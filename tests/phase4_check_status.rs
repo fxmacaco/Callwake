@@ -1065,7 +1065,10 @@ fn trust_is_only_given_when_named() {
         stdout(&setup.output().expect("run setup"))
     };
     let text = run(&["--yes"]);
-    assert!(text.contains("is not in trusted_workspaces"), "{text}");
+    assert!(
+        text.contains("not used for projects that are not in trusted_workspaces"),
+        "{text}"
+    );
     let text = run(&["--trust"]);
     assert!(text.contains("to trusted_workspaces in "), "{text}");
     assert!(text.contains("jdtls -> "), "{text}");
