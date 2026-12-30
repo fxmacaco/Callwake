@@ -107,10 +107,24 @@ impl Literal {
 /// Returns `content` with the text of comments, strings and regular expressions replaced by
 /// spaces. Line breaks and all byte offsets stay the same, and quotes are kept.
 pub fn mask_non_code(content: &str, language: Language) -> String {
+    mask(content, language, true)
+}
+
+/// Like [`mask_non_code`], but keeps strings.
+pub fn mask_comments(content: &str, language: Language) -> String {
+    mask(content, language, false)
+}
+
+fn mask(content: &str, language: Language, with_literals: bool) -> String {
     let src = content.as_bytes();
     let mut masked = src.to_vec();
     // Literals around the current position together with the open braces in their code.
     let mut enclosing: Vec<(Literal, usize)> = Vec::new();
+    let blank_literal = |masked: &mut [u8], from: usize, to: usize| {
+        if with_literals {
+            blank(masked, from, to);
+        }
+    };
     let mut i = 0;
     if content.starts_with("#!") && !content.starts_with("#![") {
         i = line_end(src, 0);
@@ -143,15 +157,15 @@ pub fn mask_non_code(content: &str, language: Language) -> String {
                 let len = content[i + 1..].chars().next().map_or(0, char::len_utf8);
                 if len > 0 && src.get(i + 1 + len) == Some(&b'\'') {
                     if word_before(src, i) == b"b" {
-                        blank(&mut masked, i - 1, i);
+                        blank_literal(&mut masked, i - 1, i);
                     }
-                    blank(&mut masked, i + 1, i + 1 + len);
+                    blank_literal(&mut masked, i + 1, i + 1 + len);
                     i += len + 1;
                 }
             }
             b'/' if is_script(language) => {
                 if let Some(end) = regex_end(src, &masked, i) {
-                    blank(&mut masked, i + 1, end);
+                    blank_literal(&mut masked, i + 1, end);
                     i = end;
                     continue;
                 }
@@ -161,7 +175,7 @@ pub fn mask_non_code(content: &str, language: Language) -> String {
                 let text = i + opened.repeat;
                 // A quote without a counterpart is most likely an apostrophe in JSX text.
                 if opened.multiline || !matches!(opened.scan(src, text), TextEnd::Unterminated(_)) {
-                    blank(&mut masked, i - prefix, i);
+                    blank_literal(&mut masked, i - prefix, i);
                     literal = Some((opened, text));
                 }
             }
@@ -174,16 +188,16 @@ pub fn mask_non_code(content: &str, language: Language) -> String {
         };
         i = match literal.scan(src, text) {
             TextEnd::Closed(end) => {
-                blank(&mut masked, text, end);
+                blank_literal(&mut masked, text, end);
                 end + literal.repeat + literal.hashes
             }
             TextEnd::Code(brace) => {
-                blank(&mut masked, text, brace);
+                blank_literal(&mut masked, text, brace);
                 enclosing.push((literal, 0));
                 brace + 1
             }
             TextEnd::Unterminated(end) => {
-                blank(&mut masked, text, end);
+                blank_literal(&mut masked, text, end);
                 end
             }
         };
@@ -340,6 +354,15 @@ fn regex_end(src: &[u8], masked: &[u8], at: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strings_can_be_kept() {
+        let code = "a('b // c', `d ${e /* f */}`); // g\n/* h */ i";
+        assert_eq!(
+            mask_comments(code, Language::JavaScript),
+            "a('b // c', `d ${e        }`);     \n        i"
+        );
+    }
 
     /// Returns the remaining words, which must be exactly those that are code.
     fn words(content: &str, language: Language) -> String {

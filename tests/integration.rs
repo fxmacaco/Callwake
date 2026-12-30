@@ -178,7 +178,10 @@ fn mcp_initialize_latency_discovery_and_schema_budget() {
         .collect();
     assert_eq!(
         names,
-        ["check", "impact", "rename", "tests", "context", "outline"]
+        [
+            "check", "impact", "context", "outline", "rename", "delete", "tests", "review",
+            "unused"
+        ]
     );
 
     let schema_serialized = serde_json::to_string(&tools_resp["result"]).expect("serialize tools");
@@ -186,12 +189,12 @@ fn mcp_initialize_latency_discovery_and_schema_budget() {
     let token_est = char_count.div_ceil(4);
     println!("MCP tools/list schema footprint: {char_count} chars (~{token_est} tokens)");
     assert!(
-        char_count < 2_600,
-        "tools/list schema exceeded 2,600 chars: {char_count}"
+        char_count < 2_400,
+        "tools/list schema exceeded 2,400 chars: {char_count}"
     );
     assert!(
-        token_est < 650,
-        "tools/list schema exceeded 650 tokens: {token_est}"
+        token_est < 600,
+        "tools/list schema exceeded 600 tokens: {token_est}"
     );
 
     drop(stdin);

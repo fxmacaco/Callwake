@@ -17,7 +17,9 @@ use super::lifecycle::measure_memory;
 use super::pool::retire_sessions;
 use super::session::{run_blocking, ClientContext, SessionLease, WorkspaceSession};
 use super::{lock, DaemonState, MAX_REQUEST_LIMIT, REQUEST_TIMEOUT_ENV_VAR};
-use crate::daemon::root::{is_file_on_disk, is_path_within_root, Language};
+use crate::daemon::root::{
+    confine_path_to_workspace, is_file_on_disk, is_path_within_root, Language,
+};
 use crate::daemon::sync::ContentId;
 use crate::error::{CallwakeError, DaemonError, Result};
 use crate::ipc::{
@@ -32,7 +34,7 @@ use crate::lsp::diagnostics::{
 use crate::lsp::fuzzy::{is_mentioned, resolve_symbol, ResolvedSymbol};
 use crate::lsp::readiness::{LoadedAnswer, QueryScope, ReadinessSignal};
 use crate::lsp::settle::DiagnosticsTarget;
-use crate::lsp::uri::{display_path, uri_to_path};
+use crate::lsp::uri::{display_path, path_str_to_uri, uri_to_path};
 use crate::lsp::verdict::Verdict;
 use crate::tools::dependents::project_dir;
 use crate::tools::rename::contains_word;
@@ -176,9 +178,11 @@ impl DaemonState {
                 self.request_shutdown();
                 Ok(json!({ "stopping": true }))
             }
+            "lsp/warm" => self.rpc_warm(req),
             "lsp/check" => self.rpc_check(req, watch).await,
             "lsp/impact" => self.rpc_impact(req, watch).await,
             "lsp/rename" => self.rpc_rename(req, watch).await,
+            "lsp/move" => self.rpc_move(req, watch).await,
             "lsp/context" => self.rpc_context(req, watch).await,
             "lsp/outline" => self.rpc_outline(req, watch).await,
             other => Err(DaemonError::UnknownMethod(other.to_string()).into()),
@@ -226,12 +230,34 @@ impl DaemonState {
         })
     }
 
+    /// Starts the server for a file, if there is none yet, without waiting for it.
+    fn rpc_warm(self: &Arc<Self>, req: &IpcRequest) -> Result<Value> {
+        let (file, workspace_root) = requested_file(req)?;
+        let state = Arc::clone(self);
+        let client = ClientContext::of(req);
+        tokio::spawn(async move {
+            let warm = async {
+                let (session, file) = state.open_session(file, workspace_root, &client).await?;
+                Self::sync_file(session, file).await
+            };
+            if let Err(err) = warm.await {
+                // The next request that needs the server reports it.
+                state
+                    .logger
+                    .info("daemon:warm", &format!("nothing was started: {err}"));
+            }
+        });
+        Ok(json!({ "started": true }))
+    }
+
     async fn rpc_check(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
         let workspace_wide = req
             .params
             .get("workspace_wide")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // Clients before 1.1.0 do not say whether they want them, and expect all.
+        let with_hints = req.params["hints"].as_bool().unwrap_or(true);
         let directory = optional_path_param(&req.params, "directory");
         if Language::from_path(Path::new(required_str_param(&req.params, "file")?))?
             == Language::Rust
@@ -251,6 +277,7 @@ impl DaemonState {
                 directory,
                 whole_workspace: workspace_wide,
                 files,
+                with_hints,
             };
             let summary = self.check_compiled(query, &ClientContext::of(req)).await?;
             return Ok(serde_json::to_value(summary)?);
@@ -287,7 +314,13 @@ impl DaemonState {
                 None if workspace_wide => QueryTarget::Workspace,
                 None => QueryTarget::File(uri),
             };
-            let mut summary = summarize(&*client.lock_diagnostics()?, false, query, verdict);
+            let mut summary = summarize(
+                &*client.lock_diagnostics()?,
+                false,
+                query,
+                with_hints,
+                verdict,
+            );
 
             if summary.is_complete() {
                 // Looks for edits after reading the diagnostics, so that none in between is missed.
@@ -353,6 +386,32 @@ impl DaemonState {
             .await?;
         answer.indexing |= !has_all_uses;
         requested.respond(&uri, answer, &["edit"])
+    }
+
+    /// Returns what has to change to move a file. The client decides whether to do it.
+    async fn rpc_move(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
+        let to = path_str_to_uri(required_str_param(&req.params, "to")?)?;
+        tokio::time::sleep(WATCHER_DELAY).await;
+        let document = self.sync_requested_file(req, watch).await?;
+        // Without a configuration, some servers only know open files.
+        let (_, workspace_root) = requested_file(req)?;
+        let importers = req.params["importers"].as_array().into_iter().flatten();
+        for path in importers.filter_map(Value::as_str) {
+            let path = confine_path_to_workspace(Path::new(path), &workspace_root)?;
+            let language = document.session.client.language();
+            if Language::from_path(&path)?.session_language() == language.session_language() {
+                let sync = tokio::spawn(Self::sync_file(document.session.share(), path));
+                sync.await.map_err(DaemonError::BackgroundTask)??;
+            }
+        }
+        let SyncedDocument { session, uri, .. } = document;
+        let client = &session.client;
+        let answer = client
+            .answer_when_loaded(QueryScope::Project, self.cold_start(client), || {
+                client.will_rename_file(&uri, &to)
+            })
+            .await?;
+        Ok(json!({ "edit": answer.value, "indexing": answer.indexing }))
     }
 
     /// Makes sure that the server knows all files which may use `symbol`. Returns false if there are
@@ -549,9 +608,10 @@ pub(super) fn summarize(
     store: &DiagnosticsStore,
     of_compiler: bool,
     target: QueryTarget<'_>,
+    with_hints: bool,
     mut verdict: Verdict,
 ) -> DiagnosticsSummary {
-    let mut summary = store.query(target, MAX_DIAGNOSTICS_CAP);
+    let mut summary = store.query_with(target, MAX_DIAGNOSTICS_CAP, with_hints);
     if of_compiler {
         let errors = store.errors_outside(target);
         summary.errors_elsewhere = errors.len();

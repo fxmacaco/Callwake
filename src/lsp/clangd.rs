@@ -11,6 +11,7 @@ use std::time::Instant;
 use serde_json::{json, Value};
 use tokio::time::timeout;
 
+use crate::daemon::files::read_source_text;
 use crate::daemon::registry::{find_executable_in_dir, ResolvedServer};
 use crate::error::{CallwakeError, DaemonError, Result};
 use crate::lsp::client::LspClient;
@@ -89,13 +90,18 @@ fn find_programs(server: &ResolvedServer, names: &[&str]) -> Vec<PathBuf> {
 
 /// Returns true if `clangd` knows all files of the project that `file` belongs to.
 pub fn has_compile_commands(file: &Path) -> bool {
-    file.ancestors().skip(1).any(|dir| {
-        let places = [
+    compile_commands_of(file).is_some()
+}
+
+/// Returns the file from which `clangd` learns how `file` is compiled.
+pub(crate) fn compile_commands_of(file: &Path) -> Option<PathBuf> {
+    let mut places = file.ancestors().skip(1).flat_map(|dir| {
+        [
             dir.join(COMMANDS_FILE),
             dir.join("build").join(COMMANDS_FILE),
-        ];
-        places.iter().any(|place| place.is_file())
-    })
+        ]
+    });
+    places.find(|place| place.is_file())
 }
 
 fn has_flags(file: &Path) -> bool {
@@ -160,8 +166,9 @@ impl LspClient {
         })
     }
 
-    /// Tells the server that the header at `path` is C if the whole project is. It would take it for
-    /// C++, in which some C is wrong, and functions are not the same as those of C.
+    /// Tells the server which language the header at `path` is in: C if the whole project is, and else
+    /// C++. On its own, it would take it for Objective-C++, in which some of both is wrong. The headers
+    /// of Windows, for example, do not define `BOOL` there.
     pub(crate) async fn tell_header_language(&self, path: &Path) -> Result<()> {
         let is_header = path.extension().is_some_and(|extension| extension == "h");
         if !is_header || self.progress().signal() != ReadinessSignal::EveryVersion {
@@ -170,24 +177,22 @@ impl LspClient {
         let (header, root) = (path.to_path_buf(), self.diagnostics_root().to_path_buf());
         let known = self.is_c_project.get().copied();
         let find = move || {
-            if has_compile_commands(&header) || has_flags(&header) {
-                return (None, false);
+            if has_compile_commands(&header) || has_flags(&header) || is_objective_c(&header) {
+                return None;
             }
-            let is_c_project = known.unwrap_or_else(|| is_c_project(&root));
-            (Some(is_c_project), is_c_project)
+            Some(known.unwrap_or_else(|| is_c_project(&root)))
         };
-        let (found, is_c) = tokio::task::spawn_blocking(find)
+        let found = tokio::task::spawn_blocking(find)
             .await
             .map_err(DaemonError::BackgroundTask)?;
-        if let Some(found) = found {
-            let _ = self.is_c_project.set(found);
-        }
-        if !is_c {
+        let Some(is_c) = found else {
             return Ok(());
-        }
+        };
+        let _ = self.is_c_project.set(is_c);
         let (file, dir) = (display(path), display(path.parent().unwrap_or(path)));
         let mut command = vec!["clang".to_string()];
         command.extend(self.fallback_flags.iter().cloned());
+        command.push(if is_c { "-xc-header" } else { "-xc++-header" }.to_string());
         command.push(file.clone());
         let settings = json!({
             "compilationDatabaseChanges": {
@@ -205,6 +210,15 @@ impl LspClient {
 /// Returns `path` in the notation of the system, which the server compares it in.
 fn display(path: &Path) -> String {
     strip_windows_verbatim_prefix(&path.to_string_lossy())
+}
+
+/// Returns true if the header at `path` contains anything that is neither C nor C++.
+fn is_objective_c(path: &Path) -> bool {
+    const DIRECTIVES: [&str; 5] = ["#import", "@interface", "@protocol", "@class", "@import"];
+    read_source_text(path).is_ok_and(|text| {
+        let mut lines = text.lines().map(str::trim_start);
+        lines.any(|line| DIRECTIVES.iter().any(|word| line.starts_with(word)))
+    })
 }
 
 /// Returns true if there is source code in C and none in C++ below `root`.
@@ -256,6 +270,21 @@ mod tests {
         server.trust = Some(WorkspaceTrust::new(&project, &trusted));
         let expected = format!("--query-driver={}", display_path(&gcc));
         assert_eq!(extra_args(&server)[1..], [expected]);
+    }
+
+    #[test]
+    fn objective_c_is_recognized_by_its_directives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let header = tmp.path().join("a.h");
+        for (text, expected) in [
+            ("#import <Foundation/Foundation.h>\n", true),
+            ("#pragma once\n  @interface Shop : NSObject\n@end\n", true),
+            ("#include <windows.h>\n// see #import\nBOOL f();\n", false),
+            ("", false),
+        ] {
+            fs::write(&header, text).unwrap();
+            assert_eq!(is_objective_c(&header), expected, "{text}");
+        }
     }
 
     #[test]

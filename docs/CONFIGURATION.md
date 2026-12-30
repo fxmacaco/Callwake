@@ -307,6 +307,111 @@ Not renamed: price -> total would have led to 3 new errors, so all files are as 
 
 A Java class takes its file along. Places in comments and strings are listed, but not changed. `--line` picks one of several symbols with the same name. The command exits with 1 if nothing was renamed, and with 3 if it was but not everything could be checked.
 
+## Move a file
+
+```bash
+callwake move src/price.ts src/tax/price.ts --dry-run
+callwake move src/price.ts src/tax/price.ts
+```
+
+```text
+Moved src/price.ts -> src/tax/price.ts, and changed 1 place in 1 file.
+  src/cart.ts (1)
+[status: complete | no new errors in 4 files: the changed ones and all that depend on them]
+```
+
+The target is a new path or a directory, and missing directories are created. Imports in other files and in the moved one are updated, and `#include` lines in C and C++. New errors undo everything, as with `rename`. An existing file is never replaced. Files that are not source code but name the old path, such as `CMakeLists.txt` or a README, are listed and not changed. To rename a Java class with its file, use `rename`.
+
+## Delete a function
+
+```bash
+callwake delete src/price.ts rate
+```
+
+```text
+Not deleted: fn rate is still used in 1 place:
+  src/price.ts:3  return net * (1 + rate());
+[status: still used, nothing was changed]
+```
+
+Without any uses, the function, type or constant is deleted together with its comments and decorators, and in C and C++ with its declaration in the header. The report lists what nothing uses anymore after that. Methods that override or implement another one are refused, because they can be called through it. So are values whose computation may do something.
+
+## Review of your changes
+
+```bash
+callwake review                 # everything since the last commit, with new files
+callwake review src --base main # what a branch has changed in a directory
+```
+
+```text
+Changes in 1 file:
+src/price.ts
+  removed oldRate
+  changed fn rate (L6-L8), used once
+
+No diagnostics.
+[status: complete | scope: 4 of 4 files: the changed ones and all that depend on them]
+
+Tests that depend on src/price.ts:
+  src/cart.test.ts
+Run: npx vitest run src/cart.test.ts
+[status: not run | 1 file, for changes in src/price.ts]
+```
+
+This needs `git`. `--run` also runs the tests, in a [trusted workspace](#trusted-workspaces). Nothing is changed or committed. As with `check`, errors in the code do not change the exit code. It is 1 if a test failed.
+
+## Find by name
+
+```bash
+callwake find Cart.total
+callwake find total --path src/shop
+```
+
+```text
+src/cart.ts:L6-L8  method in Cart
+  total(): number {
+    return this.items.reduce((sum, net) => sum + price(net), 0);
+  }
+```
+
+Shows the code of up to three definitions and the places of up to 20. `--lines` changes how much code is shown, 80 lines by default. If nothing has the name, similar ones are listed.
+
+## Callers
+
+```bash
+callwake callers src/price.ts rate
+```
+
+```text
+Callers of 'rate' (src/price.ts:6):
+  price  src/price.ts:3
+    total  src/cart.ts:7
+      checkout  src/checkout.ts:4 ...
+      and 1 test
+Callers of lines that end with ... were not looked for.
+```
+
+Three levels are shown by default, and up to eight with `--depth`.
+
+## Unused code
+
+```bash
+callwake unused
+callwake unused src/shop
+```
+
+```text
+Nothing uses these:
+  src/checkout.ts:3-5  fn checkout
+Only tests, benchmarks or examples use these:
+  src/cart.ts:3-9  class Cart
+  src/cart.ts:6-8  method total
+Names not looked at: 1 that are also in strings or configuration.
+[status: complete | 4 files]
+```
+
+Uses are searched in the whole project, also if you name a directory. The list is meant to be read, and nothing is deleted. `public` marks what other projects may use. Not listed are entry points such as `main`, methods that override others, functions that a decorator or annotation registers, names that also occur in strings or configuration, and common names that several things share. Without `complete`, there was not enough time for everything, so name a directory.
+
 ## Affected tests
 
 ```bash
@@ -314,7 +419,7 @@ callwake tests src/price.ts         # only name them
 callwake tests src/price.ts --run   # run them
 ```
 
-Lists the test files that depend on the given files, and the command that runs only those: Vitest, Jest, Mocha, Bun or Node.js for TypeScript and JavaScript, `pytest`, `go test` for the affected packages, and `cargo test` for the affected crates. There is none for Java, C and C++ yet, so that you only get the files.
+Lists the test files that depend on the given files, and the command that runs only those: Vitest, Jest, Mocha, Bun or Node.js for TypeScript and JavaScript, `pytest`, `go test` for the affected packages, `cargo test` for the affected crates, and Gradle or Maven for Java, with the wrapper of the project if it has one. For C and C++, Callwake builds the affected test programs of a CMake project and runs them with `ctest`. That needs a build directory that CMake has already configured.
 
 With `--run`, Callwake runs them for up to 110 seconds and shows only the failures. Tests are programs of the project, so this needs a [trusted workspace](#trusted-workspaces). The exit code is 1 if a test failed and 3 if some could not be run.
 
@@ -329,9 +434,13 @@ callwake stop             # or: callwake daemon --stop
 
 `callwake status` lists the warm language servers with the memory they use, including their child processes.
 
+The server for Java needs about half a minute to load a project. With the [hooks of Claude Code](#claude-code), it is started when you send a message, for the Java project that the session worked on last or that the message names, so that it is ready for the first check.
+
 `callwake check` waits up to 2 seconds for the server to report on an edited file, and longer if Pyright or BasedPyright announces that it is still analyzing. For Rust, the daemon runs `cargo check --all-targets` for the package of the file, up to the limit for loading a project, and no language server is needed. The scope names the package, such as `file src/lib.rs only, compiled with package shop`: packages that use it are not checked. If the run takes longer, the result is `partial`, and the run goes on so that the next call is faster.
 
 For a directory, it checks every source file, for at most 45 seconds. A result that ran out of time is `partial`. Rust files are checked together, one compiler run per Cargo workspace, and the result is only `complete` if each of them belongs to a crate that compiled or has an error itself. If files are left out, because they are not UTF-8 text, are larger than 16 MiB or are links that leave the workspace, the result is `partial` and says why. Checking such a file by itself is an error.
+
+Hints, such as an unused variable, are only counted. `--hints` lists them, and the MCP argument is `hints`.
 
 ### Status of a check
 
@@ -359,7 +468,7 @@ Other reasons for `partial`:
 
 A language server that was just started knows only part of the project, so the first requests wait until it has loaded everything they depend on: up to 30 seconds for Rust, 20 for Go, C and C++, 45 for Java and 15 for TypeScript, JavaScript and Python. Set `CALLWAKE_INDEXING_TIMEOUT_SECS` (1 to 600) in the environment of the process that starts the daemon to change the limit for all languages. Requests to a loaded server do not wait.
 
-If the limit passes, the result of `check` is `partial`. `impact`, `context` and `outline` return what the server knows so far, followed by:
+If the limit passes, the result of `check` is `partial`. `impact`, `callers`, `find`, `unused`, `context` and `outline` return what the server knows so far, followed by:
 
 ```text
 [warning: language server still indexing — results may be incomplete; retry in a moment]
@@ -386,6 +495,7 @@ These limits apply:
 | Diagnostics for files outside the workspace | 64 files |
 | Reference lines per `impact` call | 500 |
 | Symbols listed by `outline` | 200, innermost are omitted first |
+| Time for `find`, `callers`, `review` and `unused` | 40 to 45 seconds, then the result says what is missing |
 | Idle shutdown | 15 minutes (`CALLWAKE_IDLE_TIMEOUT_SECS`) |
 | Memory per language server | 2 GiB including its child processes, then the server is stopped once it is unused |
 | Memory of all language servers | Three quarters of the physical memory (`CALLWAKE_MAX_MEMORY_MB`, at least 256) |

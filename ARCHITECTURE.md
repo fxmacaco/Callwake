@@ -86,7 +86,7 @@ An old binary somewhere on `PATH` can therefore never replace a newer daemon.
 | Channel | Unix domain socket `callwake.sock` in `$XDG_RUNTIME_DIR/callwake` or `~/.cache/callwake` | Named pipe `\\.\pipe\callwake-<user-hash>` |
 | Access | Socket `0600`, directory `0700` | Access list with only the user's SID, remote clients rejected |
 
-A frame is a 4-byte big-endian length followed by JSON, at most 64 MiB. The methods are `lsp/check`, `lsp/impact`, `lsp/rename`, `lsp/context`, `lsp/outline`, `daemon/status`, `daemon/shutdown`, `daemon/ping` and `daemon/cancel`.
+A frame is a 4-byte big-endian length followed by JSON, at most 64 MiB. The methods are `lsp/check`, `lsp/impact`, `lsp/rename`, `lsp/move`, `lsp/context`, `lsp/outline`, `lsp/warm`, `daemon/status`, `daemon/shutdown`, `daemon/ping` and `daemon/cancel`.
 
 A client uses one connection for all of its requests, including concurrent ones. The CLI opens it for a command, and the MCP server keeps it until the daemon is replaced. The daemon works on up to 32 requests of a connection at a time and holds up to 1,024. Responses are sent as they finish and matched by `id`.
 
@@ -178,32 +178,42 @@ LSP requests take a position, but callers know names. `resolve_symbol` in `src/l
 
 "Fuzzy" means tolerant of case and qualification. There is no matching by edit distance, so a misspelled name is an error.
 
-`impact` then requests all references to this position. The result is a flat list and **not a call graph**: it contains direct references, and callers of callers take another call. `src/tools/impact.rs` puts production code before documentation, tests, examples and third-party code (`src/tools/path_filter.rs`), counts references per file and prints up to 30 of them. `src/tools/tsconfig.rs` adds a note if TypeScript projects next to the current one may hold further references.
+`impact` then requests all references to this position. The result is a flat list of direct references. `src/tools/impact.rs` puts production code before documentation, tests, examples and third-party code (`src/tools/path_filter.rs`), counts references per file and prints up to 30 of them. `src/tools/tsconfig.rs` adds a note if TypeScript projects next to the current one may hold further references.
 
-## Dependents, rename and tests
+`src/tools/callers.rs` builds the call graph from the same answers: it takes the references to a function, finds the innermost named symbol around each in the outline of its file, and asks again for those. It stops after a number of levels, at tests, and at functions that it has shown before.
+
+`src/tools/find.rs` needs no file. Asking a server for the symbols of a workspace is no help, because most know only a part of it. Instead, the text of the source files decides which ones may define the name, and the outlines of those files from the language server decide which ones do.
+
+`src/tools/unused.rs` works the other way round. It asks for the symbols of each file, and counts where their names occur in the code of the whole project. A name that only one thing has and that occurs nowhere else is unused. If several things share a name, the server says which one each place means, and a place that it does not know counts as a use of all of them. What only unused code uses is unused as well. Names in strings and in other kinds of files are left out, because something may call them by name, and so are entry points, overridden methods and functions with a decorator or annotation that registers them.
+
+## Dependents, changes and tests
 
 No language server can be asked which files import another one, and a check of the whole project after each edit takes too long. `src/tools/dependents.rs` reads the source files instead and follows their imports, `use` and `mod`, package clauses and `#include`. Where a language allows more than one reading, it takes all of them: a file too many costs time, and one too few would hide an error. This list is only used to decide what to check or test. What is wrong always comes from a language server or compiler.
 
-`src/tools/rename.rs` asks the language server for the edits of a rename and does not trust them:
+`src/tools/edits.rs` changes code for `rename`, `move` and `delete`:
 
-1. Each edit may only replace the old name by the new one, in files of the project that still have the content that the server saw. Files may only be renamed along with a class that they are named after.
+1. Edits that a language server proposes may only touch files of the project that still have the content that the server saw. For `rename`, each may only replace the old name by the new one. For `move`, each may only change a path or the name of a package or module.
 2. The errors in these files and all that depend on them are recorded before and after the change.
 3. If there are new ones, or the command is interrupted, all files get their old content back, except for those that somebody else has changed in the meantime.
 
-`src/tools/affected.rs` picks the test files among the dependents, and the runner from the configuration of the package. It starts the runner itself, not a script of the project, and only in trusted ones.
+`src/tools/move_file.rs` asks the server what a new path changes. Two of them do not answer that, so `#include` lines and the imports of Python (`src/tools/python_moves.rs`) are rewritten by Callwake. `src/tools/delete.rs` asks for all uses of a symbol first and only goes on if there are none. It takes the comments, decorators and header declaration of the symbol along, and lists what is unused now.
 
-`src/tools/guard.rs` answers the events of a coding agent. It remembers which files were edited since the last message of the user, checks them and their dependents when the agent wants to finish, and holds it back up to five times while there are errors. What went wrong in the check itself never holds it back.
+`src/tools/changes.rs` reads from git what has changed, in a way that runs no program that the repository names. `src/tools/review.rs` compares the outlines before and after, and adds the uses, errors and tests.
+
+`src/tools/affected.rs` picks the test files among the dependents, and the runner from the configuration of the package. It starts the runner itself, not a script of the project, and only in trusted ones. For Java, C and C++, `src/tools/build_tests.rs` uses the build of the project: Gradle or Maven, with the wrapper that comes with it if there is one, and CMake with `ctest`.
+
+`src/tools/guard.rs` answers the events of a coding agent. It remembers which files were edited since the last message of the user, checks them and their dependents when the agent wants to finish, and holds it back up to five times while there are errors. What went wrong in the check itself never holds it back. With a message of the user, `src/tools/warm.rs` starts the server for Java early, because it takes about half a minute.
 
 ## MCP server
 
-`src/mcp/stdio.rs` handles newline-delimited JSON-RPC 2.0 without an MCP library. It offers six tools and no resources or prompts.
+`src/mcp/stdio.rs` handles newline-delimited JSON-RPC 2.0 without an MCP library. It offers nine tools and no resources or prompts. Some stand for more than one command, because every tool costs tokens in each request: `rename` without a symbol is `move`, `context` without a file is `find`, and `impact` with a depth is `callers`.
 
 - `initialize` is answered without contacting the daemon, so clients start quickly.
 - Tool calls run concurrently, up to 16 at a time, and are answered as they finish. Everything else, such as `ping`, is answered at once. Only the loop writes to standard output, one complete line at a time.
 - `notifications/cancelled` stops a tool call. When the client closes the input, calls in progress get up to two minutes to finish.
 - A line that is not valid UTF-8 or JSON is answered with error `-32700`, and arguments of the wrong type with `-32602`. Neither ends the server.
 - Tool results are the same text as on the command line, not JSON, to save tokens.
-- The `tools/list` result has 2,540 characters, which is about 635 tokens at four characters per token. Tests enforce a limit of 2,600 characters.
+- The `tools/list` result has 2,115 characters, which is about 529 tokens at four characters per token. Tests enforce a limit of 2,120 characters. Options that are rarely needed work, but are not in the schema. Reports name them where they help.
 - Nothing is written to standard error, because some clients never read it and the pipe would fill up.
 
 ## Local dashboard
@@ -219,4 +229,4 @@ The numbers come from a ledger in the user's data directory. `src/stats/storage.
 - Memory is measured every five seconds. A server that grows faster than that can exceed the limits for a moment.
 - A client whose toolchain or variables differ from those of others needs a language server of its own for the same project.
 - The daemon serves a single user. There is no remote mode.
-- `rename` is the only tool that changes code.
+- `rename`, `move` and `delete` are the only tools that change code.

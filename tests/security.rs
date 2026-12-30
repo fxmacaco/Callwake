@@ -550,7 +550,14 @@ fn workspace_with_link(behavior: &str) -> (Workspace, PathBuf) {
     (workspace, outside)
 }
 
-const REQUESTS: &[&str] = &["lsp/check", "lsp/outline", "lsp/impact", "lsp/context"];
+const REQUESTS: &[&str] = &[
+    "lsp/check",
+    "lsp/outline",
+    "lsp/impact",
+    "lsp/context",
+    "lsp/move",
+    "lsp/warm",
+];
 
 fn requests_have_to_name_their_workspace() {
     let (workspace, _) = workspace_with_link("echo");
@@ -559,7 +566,7 @@ fn requests_have_to_name_their_workspace() {
     for file in [&inside, &workspace.root().join("linked").join("secret.ts")] {
         for method in REQUESTS {
             for root in [Value::Null, json!(""), json!(7)] {
-                let mut params = json!({ "file": file, "symbol": "sentinel" });
+                let mut params = json!({ "file": file, "symbol": "sentinel", "to": file });
                 if !root.is_null() {
                     params["workspace_root"] = root;
                 }
@@ -590,8 +597,14 @@ fn links_out_of_the_workspace_are_rejected() {
             let params = json!({
                 "file": file,
                 "symbol": "sentinel",
+                "to": file,
                 "workspace_root": workspace.root()
             });
+            if *method == "lsp/warm" {
+                // Does not wait for the server, which must not have been started in the end.
+                daemon.expect_ok(method, params);
+                continue;
+            }
             let error = daemon.request(method, params).error.expect(method).message;
             let expected = "security policy violation: ";
             assert!(error.starts_with(expected), "{method}: {error}");
@@ -618,6 +631,7 @@ fn links_out_of_the_workspace_are_rejected() {
         assert!(error.message.starts_with(expected), "{error:?}");
     }
     let cli = Cli::new(&workspace);
+    workspace.write("own.ts", "export const own = 1;\n");
     for args in [
         ["check", "linked/secret.ts"].as_slice(),
         &["outline", "linked/secret.ts"],
@@ -625,6 +639,14 @@ fn links_out_of_the_workspace_are_rejected() {
         &["context", "linked/secret.ts", "sentinel"],
         &["hook", "--file", "linked/secret.ts"],
         &["check", "linked"],
+        &["callers", "linked/secret.ts", "sentinel"],
+        &["delete", "linked/secret.ts", "sentinel"],
+        &["move", "linked/secret.ts", "own.ts"],
+        &["move", "own.ts", "linked/own.ts"],
+        &["find", "sentinel", "--path", "linked"],
+        &["review", "linked"],
+        &["unused", "linked"],
+        &["unused", "linked/secret.ts"],
     ] {
         let output = cli.run(args);
         assert_eq!(output.status.code(), Some(1), "{output:?}");

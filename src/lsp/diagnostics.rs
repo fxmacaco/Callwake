@@ -132,6 +132,9 @@ pub struct DiagnosticsSummary {
     pub total_count: usize,
     pub truncated_count: usize,
     pub overflow_notice: Option<String>,
+    /// Hints that were found but left out of everything else, because nobody asked for them.
+    #[serde(default)]
+    pub hidden_hints: usize,
     /// Whether the result covers its scope. An empty `diagnostics` list only means that there
     /// are no problems if this is [`CheckStatus::Complete`].
     #[serde(default)]
@@ -504,6 +507,16 @@ impl DiagnosticsStore {
     /// 1. Severity: `Error` > `Warning` > `Information` > `Hint`.
     /// 2. URI, range, message, code, source (for complete determinism).
     pub fn query(&self, target: QueryTarget<'_>, limit: usize) -> DiagnosticsSummary {
+        self.query_with(target, limit, true)
+    }
+
+    /// Returns the diagnostics like [`Self::query`]. Without `with_hints`, hints are only counted.
+    pub fn query_with(
+        &self,
+        target: QueryTarget<'_>,
+        limit: usize,
+        with_hints: bool,
+    ) -> DiagnosticsSummary {
         let mut seen = HashSet::new();
         let mut all: Vec<&DiagnosticItem> = self
             .by_uri
@@ -521,6 +534,10 @@ impl DiagnosticsStore {
                 ))
             })
             .collect();
+
+        let found = all.len();
+        all.retain(|item| with_hints || item.severity != DiagnosticSeverity::Hint);
+        let hidden_hints = found - all.len();
 
         all.sort_by(|a, b| {
             a.severity
@@ -548,6 +565,7 @@ impl DiagnosticsStore {
             total_count,
             truncated_count,
             overflow_notice,
+            hidden_hints,
             indexing: true,
             ..DiagnosticsSummary::default()
         }

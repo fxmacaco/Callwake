@@ -5,43 +5,29 @@
 //! together with all that depend on them. Nothing but the name is ever changed, whatever the server
 //! asks for, and only in files of the project itself.
 
-use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::task::spawn_blocking;
 
 use crate::daemon::files::{read_file, read_source_text, MAX_FILE_BYTES};
-use crate::daemon::root::{confine_path_in_workspace, Language};
-use crate::error::{CallwakeError, Result};
-use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticSeverity};
-use crate::lsp::encoding::{Position, Range};
+use crate::daemon::root::Language;
+use crate::error::Result;
+use crate::lsp::diagnostics::DiagnosticItem;
 use crate::lsp::masking::mask_non_code;
-use crate::lsp::uri::uri_to_path;
 use crate::lsp::verdict::CheckStatus;
-use crate::tools::check::{
-    describe_files, execute_check_on, failed_check, format_diagnostic_line, short_reason,
-    CheckTarget,
-};
+use crate::tools::check::describe_files;
 use crate::tools::dependents::project_dir;
+use crate::tools::edits::{
+    apply_edits, describe_check, describe_list, push_obstacles, refused, Edits, FileChange, Judge,
+    Proposal, TextEdit,
+};
 use crate::tools::impact::FileReferenceCount;
-use crate::tools::sources::{is_own_source, read_source_files};
+use crate::tools::sources::read_source_files;
 use crate::tools::{
     confine_symbol_query, format_path_display, is_indexing, resolved_symbol, ToolBackend,
 };
-
-/// Time for each of the two checks, so that both fit into the minute that MCP clients commonly allow
-/// for a call.
-const CHECK_LIMIT: Duration = Duration::from_secs(25);
-
-/// Diagnostics compared. More than are ever shown, because all of them count here.
-const MAX_COMPARED: usize = 10_000;
-
-/// Errors and mentions listed in a report.
-const MAX_LISTED: usize = 10;
 
 /// What became of the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,7 +99,7 @@ pub async fn execute_rename(
     if symbol == new_name {
         return Err(refused("it already has this name"));
     }
-    let plan = Plan::of(&response["edit"], &workspace_root, &symbol, new_name)?;
+    let plan = plan(&response["edit"], &workspace_root, &symbol, new_name)?;
 
     let cwd = std::env::current_dir().ok();
     let display = |path: &Path| format_path_display(path, cwd.as_deref());
@@ -142,13 +128,23 @@ pub async fn execute_rename(
         files_checked: 0,
     };
     if !dry_run {
-        let rename = Rename {
+        let judge = Judge {
             backend,
             workspace_root: &workspace_root,
-            symbol: &symbol,
-            new_name,
+            normalize: &|message| replace_word(message, &symbol, new_name),
+            tolerates: |_| false,
         };
-        rename.run(plan, &mut summary).await?;
+        let attempt = judge.attempt(plan, Vec::new).await?;
+        summary.outcome = if attempt.is_kept {
+            RenameOutcome::Renamed
+        } else {
+            RenameOutcome::Undone
+        };
+        summary.new_errors = attempt.new_errors;
+        summary.not_restored = attempt.not_restored;
+        summary.status = Some(attempt.status);
+        summary.reason = attempt.reason;
+        summary.files_checked = attempt.files_checked;
     }
     if summary.outcome != RenameOutcome::Undone {
         let project = project_dir(&file, &workspace_root);
@@ -160,10 +156,6 @@ pub async fn execute_rename(
             .collect();
     }
     Ok(summary)
-}
-
-fn refused(reason: impl std::fmt::Display) -> CallwakeError {
-    CallwakeError::Protocol(format!("nothing was renamed: {reason}"))
 }
 
 /// Makes sure that `name` is a single word. Whether it is allowed depends on the language, which its
@@ -180,242 +172,49 @@ fn check_name(name: &str) -> Result<()> {
     }
 }
 
-fn is_word_char(c: char) -> bool {
+pub(crate) fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$')
 }
 
-/// One attempt to rename a symbol.
-struct Rename<'a> {
-    backend: &'a ToolBackend,
-    workspace_root: &'a Path,
-    symbol: &'a str,
-    new_name: &'a str,
-}
-
-/// The errors in some files and all that depend on them.
-struct Checked {
-    errors: Vec<DiagnosticItem>,
-    status: CheckStatus,
-    reason: Option<String>,
-    files: usize,
-}
-
-impl Rename<'_> {
-    async fn run(&self, plan: Plan, summary: &mut RenameSummary) -> Result<()> {
-        let paths = |moves: &Moves| {
-            let files = plan.files.iter().map(|file| moves.new_path(&file.path));
-            files.collect::<Vec<_>>()
-        };
-        let before = self.check(paths(&Moves::default())).await;
-        let moves = Moves(plan.moves.clone());
-        let after_paths = paths(&moves);
-        let write = move || Applied::write(plan);
-        let applied = spawn_blocking(write)
-            .await
-            .map_err(std::io::Error::from)??;
-        let after = self.check(after_paths).await;
-
-        summary.status = Some(after.status);
-        summary.reason = after.reason.clone();
-        summary.files_checked = after.files;
-        summary.new_errors = self.new_errors(before.errors, after.errors, &moves);
-        if summary.new_errors.is_empty() {
-            applied.keep();
-            summary.outcome = RenameOutcome::Renamed;
-        } else {
-            let left = applied.undo();
-            let left = left.iter().map(|path| format_path_display(path, None));
-            summary.not_restored = left.collect();
-            summary.outcome = RenameOutcome::Undone;
-        }
-        Ok(())
-    }
-
-    /// Checks `files` and all that depend on them.
-    async fn check(&self, files: Vec<PathBuf>) -> Checked {
-        let root = self.workspace_root.to_path_buf();
-        let target = spawn_blocking(move || CheckTarget::of_changes(root, files)).await;
-        let Ok(Some(mut target)) = target else {
-            return Checked {
-                errors: Vec::new(),
-                status: CheckStatus::Unavailable,
-                reason: Some("the changed files cannot be read".to_string()),
-                files: 0,
-            };
-        };
-        target.time_limit = CHECK_LIMIT;
-        target.max_diagnostics = MAX_COMPARED;
-        let summary = execute_check_on(self.backend, &target)
-            .await
-            .unwrap_or_else(|err| failed_check(None, &err));
-        let reason = short_reason(&summary);
-        let is_error = |item: &DiagnosticItem| item.severity == DiagnosticSeverity::Error;
-        Checked {
-            status: summary.status,
-            reason,
-            files: summary.scope.map_or(0, |scope| scope.files_checked),
-            errors: summary.diagnostics.into_iter().filter(is_error).collect(),
-        }
-    }
-
-    /// Returns the errors that were not there `before`, not even in another line or with the old
-    /// name in their message.
-    fn new_errors(
-        &self,
-        before: Vec<DiagnosticItem>,
-        after: Vec<DiagnosticItem>,
-        moves: &Moves,
-    ) -> Vec<DiagnosticItem> {
-        let key = |item: &DiagnosticItem, path: Option<PathBuf>| {
-            let message = replace_word(&item.message, self.symbol, self.new_name);
-            (path, item.code.clone(), message)
-        };
-        let mut known: HashMap<_, usize> = HashMap::new();
-        for item in &before {
-            let path = uri_to_path(&item.uri).ok();
-            let path = path.map(|path| moves.new_path(&path));
-            *known.entry(key(item, path)).or_default() += 1;
-        }
-        let mut new = after;
-        new.retain(|item| {
-            let count = known.get_mut(&key(item, uri_to_path(&item.uri).ok()));
-            match count {
-                Some(count) if *count > 0 => {
-                    *count -= 1;
-                    false
-                }
-                _ => true,
-            }
-        });
-        new
-    }
-}
-
-/// The new text of a file.
-#[derive(Debug)]
-struct FileChange {
-    path: PathBuf,
-    old: Vec<u8>,
-    new: Vec<u8>,
-    /// Number of places that differ.
-    places: usize,
-}
-
-/// Files and directories with their new name.
-#[derive(Debug, Default, Clone)]
-struct Moves(Vec<(PathBuf, PathBuf)>);
-
-impl Moves {
-    fn new_path(&self, path: &Path) -> PathBuf {
-        let mut path = path.to_path_buf();
-        for (from, to) in &self.0 {
-            if path == *from {
-                path.clone_from(to);
-            } else if let Ok(rest) = path.strip_prefix(from) {
-                path = to.join(rest);
-            }
-        }
-        path
-    }
-}
-
-/// What the language server wants to change, after making sure that this is only the name.
-#[derive(Debug)]
-struct Plan {
-    files: Vec<FileChange>,
-    moves: Vec<(PathBuf, PathBuf)>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TextEdit {
-    range: Range,
-    new_text: String,
-}
-
-impl Plan {
-    /// Reads a `WorkspaceEdit`.
-    fn of(edit: &Value, root: &Path, symbol: &str, new_name: &str) -> Result<Self> {
-        let mut edits: BTreeMap<PathBuf, Vec<TextEdit>> = BTreeMap::new();
-        let mut moves: Vec<(PathBuf, PathBuf)> = Vec::new();
-        let own_path = |uri: &Value| {
-            let path = uri_to_path(uri.as_str().unwrap_or_default())?;
-            let path = confine_path_in_workspace(&path, root, root)?;
-            if is_own_source(&path, root) {
-                Ok(path)
-            } else {
-                Err(refused(format!(
-                    "'{symbol}' is also in {}, which is not part of the project itself",
+/// Reads what the language server wants to change, and makes sure that this is only the name.
+fn plan(edit: &Value, root: &Path, symbol: &str, new_name: &str) -> Result<Edits> {
+    let proposal = Proposal::read(edit, root, |from, to| {
+        checked_move(from, to, symbol, new_name)
+    })?;
+    let mut files = Vec::new();
+    for (path, list) in proposal.edits {
+        let old = read_file(&path, MAX_FILE_BYTES)?;
+        let text = read_source_text(&path)?;
+        // Some servers combine changes that are close to each other into one.
+        let count = |edit: &TextEdit| find_word(&edit.new_text, new_name).count().max(1);
+        let places = list.iter().map(count).sum();
+        let new = apply_edits(&text, list)
+            .filter(|new| differ_only_in_name(&text, new, symbol, new_name))
+            .ok_or_else(|| {
+                refused(format!(
+                    "the language server wants to change more than the name in {}, or its view of \
+                     the file is outdated",
                     format_path_display(&path, Some(root))
-                )))
-            }
-        };
-        let mut add = |uri: &Value, list: &Value, moves: &[(PathBuf, PathBuf)]| -> Result<()> {
-            // The file may already go by its new name.
-            let new = uri_to_path(uri.as_str().unwrap_or_default())?;
-            let old = moves.iter().find(|(_, to)| *to == new);
-            let path = match old {
-                Some((from, _)) => from.clone(),
-                None => own_path(uri)?,
-            };
-            let list: Vec<TextEdit> = serde_json::from_value(list.clone())?;
-            edits.entry(path).or_default().extend(list);
-            Ok(())
-        };
-        if let Some(changes) = edit["documentChanges"].as_array() {
-            for change in changes {
-                match change["kind"].as_str() {
-                    None => add(&change["textDocument"]["uri"], &change["edits"], &moves)?,
-                    Some("rename") => {
-                        let from = own_path(&change["oldUri"])?;
-                        let to = uri_to_path(change["newUri"].as_str().unwrap_or_default())?;
-                        moves.push(checked_move(from, &to, symbol, new_name)?);
-                    }
-                    Some(kind) => {
-                        return Err(refused(format!(
-                            "the language server also wants to {kind} files"
-                        )))
-                    }
-                }
-            }
-        } else if let Some(changes) = edit["changes"].as_object() {
-            for (uri, list) in changes {
-                add(&json!(uri), list, &moves)?;
-            }
+                ))
+            })?;
+        if new.as_bytes() != old {
+            files.push(FileChange {
+                path,
+                old,
+                new: new.into_bytes(),
+                places,
+            });
         }
-
-        let mut files = Vec::new();
-        for (path, list) in edits {
-            let old = read_file(&path, MAX_FILE_BYTES)?;
-            let text = read_source_text(&path)?;
-            // Some servers combine changes that are close to each other into one.
-            let count = |edit: &TextEdit| find_word(&edit.new_text, new_name).count().max(1);
-            let places = list.iter().map(count).sum();
-            let new = apply_edits(&text, list)
-                .filter(|new| differ_only_in_name(&text, new, symbol, new_name))
-                .ok_or_else(|| {
-                    refused(format!(
-                        "the language server wants to change more than the name in {}, or its \
-                         view of the file is outdated",
-                        format_path_display(&path, Some(root))
-                    ))
-                })?;
-            if new.as_bytes() != old {
-                files.push(FileChange {
-                    path,
-                    old,
-                    new: new.into_bytes(),
-                    places,
-                });
-            }
-        }
-        if files.is_empty() {
-            return Err(refused(format!(
-                "the language server knows no place where '{symbol}' could be changed"
-            )));
-        }
-        Ok(Self { files, moves })
     }
+    if files.is_empty() {
+        return Err(refused(format!(
+            "the language server knows no place where '{symbol}' could be changed"
+        )));
+    }
+    Ok(Edits {
+        files,
+        moves: proposal.moves,
+    })
 }
 
 /// Makes sure that `from` is only renamed from `symbol` to `new_name`, and that nothing is in the way.
@@ -442,39 +241,6 @@ fn checked_move(
         return Err(refused(format!("there already is a file named {expected}")));
     }
     Ok((from, new))
-}
-
-/// Returns `text` with the `edits`, or `None` if they do not fit to it.
-fn apply_edits(text: &str, mut edits: Vec<TextEdit>) -> Option<String> {
-    edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
-    let mut starts = vec![0];
-    let bytes = text.as_bytes();
-    for (at, byte) in bytes.iter().enumerate() {
-        if *byte == b'\n' || (*byte == b'\r' && bytes.get(at + 1) != Some(&b'\n')) {
-            starts.push(at + 1);
-        }
-    }
-    let offset = |position: Position| {
-        let start = *starts.get(usize::try_from(position.line).ok()?)?;
-        let mut left = position.character;
-        for (at, c) in text[start..].char_indices() {
-            if left == 0 {
-                return Some(start + at);
-            }
-            left = left.checked_sub(u32::try_from(c.len_utf16()).ok()?)?;
-        }
-        (left == 0).then_some(text.len())
-    };
-    let mut new = String::with_capacity(text.len());
-    let mut done = 0;
-    for edit in &edits {
-        let (start, end) = (offset(edit.range.start)?, offset(edit.range.end)?);
-        new.push_str(text.get(done..start)?);
-        new.push_str(&edit.new_text);
-        done = end.max(start);
-    }
-    new.push_str(text.get(done..)?);
-    Some(new)
 }
 
 /// Compares everything but the two names, and what it takes to keep the old one for others, such as
@@ -522,7 +288,7 @@ pub(crate) fn contains_word(text: &str, word: &str) -> bool {
 }
 
 /// Returns the offsets at which `word` is in `text` as a whole.
-fn find_word<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
+pub(crate) fn find_word<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
     let found = text.match_indices(word).map(|(at, _)| at);
     found.filter(move |at| {
         !text[..*at].ends_with(is_word_char) && !text[at + word.len()..].starts_with(is_word_char)
@@ -531,7 +297,11 @@ fn find_word<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 
 
 /// Returns the places in comments and strings of `project` that mention `symbol`, with their 1-based
 /// line.
-fn mentions(project: &Path, workspace_root: &Path, symbol: &str) -> Vec<(PathBuf, usize)> {
+pub(crate) fn mentions(
+    project: &Path,
+    workspace_root: &Path,
+    symbol: &str,
+) -> Vec<(PathBuf, usize)> {
     let (found, lines) = read_source_files(project, workspace_root, |path, text| {
         let mut lines = Vec::new();
         let mut places = find_word(&text, symbol).peekable();
@@ -555,73 +325,6 @@ fn mentions(project: &Path, workspace_root: &Path, symbol: &str) -> Vec<(PathBuf
         .collect()
 }
 
-/// Files that were changed. They are put back when this is dropped, unless they shall be kept.
-struct Applied {
-    written: Vec<FileChange>,
-    moved: Vec<(PathBuf, PathBuf)>,
-}
-
-impl Applied {
-    fn write(plan: Plan) -> Result<Self> {
-        let mut applied = Self {
-            written: Vec::new(),
-            moved: Vec::new(),
-        };
-        // If any of this fails, dropping it restores the others.
-        for file in plan.files {
-            // Somebody else may have changed it since it was read.
-            if fs::read(&file.path)? != file.old {
-                return Err(refused(format!(
-                    "{} was changed in the meantime",
-                    file.path.display()
-                )));
-            }
-            let path = file.path.clone();
-            applied.written.push(file);
-            let file = &applied.written[applied.written.len() - 1];
-            fs::write(&path, &file.new).map_err(|err| CallwakeError::file_access(&path, err))?;
-        }
-        for (from, to) in plan.moves {
-            fs::rename(&from, &to).map_err(|err| CallwakeError::file_access(&from, err))?;
-            applied.moved.push((from, to));
-        }
-        Ok(applied)
-    }
-
-    fn keep(mut self) {
-        self.written.clear();
-        self.moved.clear();
-    }
-
-    /// Puts everything back, and returns the files that somebody else has changed since.
-    fn undo(mut self) -> Vec<PathBuf> {
-        self.restore()
-    }
-
-    fn restore(&mut self) -> Vec<PathBuf> {
-        while let Some((from, to)) = self.moved.pop() {
-            let _ = fs::rename(&to, &from);
-        }
-        let mut left = Vec::new();
-        for file in self.written.drain(..) {
-            let is_ours = fs::read(&file.path).is_ok_and(|now| {
-                // Only a part of it may have been written.
-                now == file.new || file.new.starts_with(&now)
-            });
-            if !is_ours || fs::write(&file.path, &file.old).is_err() {
-                left.push(file.path);
-            }
-        }
-        left
-    }
-}
-
-impl Drop for Applied {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
 /// Formats the report. Its last line says what happened, and how far that was checked.
 pub fn format_rename_text(summary: &RenameSummary) -> String {
     let (old, new) = (&summary.symbol, &summary.new_name);
@@ -629,7 +332,6 @@ pub fn format_rename_text(summary: &RenameSummary) -> String {
     let noun = if places == 1 { "place" } else { "places" };
     let extent = format!("{places} {noun} in {}", describe_files(summary.files.len()));
     let mut lines = Vec::new();
-    let cwd = std::env::current_dir().ok();
     if summary.outcome == RenameOutcome::Undone {
         let count = summary.new_errors.len();
         let noun = if count == 1 { "error" } else { "errors" };
@@ -637,16 +339,7 @@ pub fn format_rename_text(summary: &RenameSummary) -> String {
             "Not renamed: {old} -> {new} would have led to {count} new {noun}, so all files are as \
              before."
         ));
-        let errors = summary.new_errors.iter().take(MAX_LISTED);
-        lines.extend(errors.map(|item| format_diagnostic_line(item, cwd.as_deref())));
-        if count > MAX_LISTED {
-            lines.push(format!("...and {} more", count - MAX_LISTED));
-        }
-        for path in &summary.not_restored {
-            lines.push(format!(
-                "WARNING: {path} was changed by something else in the meantime and not restored"
-            ));
-        }
+        push_obstacles(&mut lines, &summary.new_errors, &[], &summary.not_restored);
         lines.push("[status: undone]".to_string());
         return lines.join("\n");
     }
@@ -660,34 +353,26 @@ pub fn format_rename_text(summary: &RenameSummary) -> String {
     let moved = summary.moved.iter();
     lines.extend(moved.map(|(from, to)| format!("  {from} -> {to}")));
     if !summary.mentions.is_empty() {
-        let count = summary.mentions.len();
-        let mut listed = summary.mentions[..count.min(MAX_LISTED)].join(", ");
-        if count > MAX_LISTED {
-            listed.push_str(&format!(" and {} more", count - MAX_LISTED));
-        }
+        let listed = describe_list(&summary.mentions);
         lines.push(format!("Still in comments or strings: {listed}"));
     }
-    let checked = describe_files(summary.files_checked);
-    lines.push(match (summary.status, &summary.reason) {
-        (None, _) => "[status: dry run, nothing was changed]".to_string(),
-        (Some(CheckStatus::Complete), _) => format!(
-            "[status: complete | no new errors in {checked}: the changed ones and all that depend \
-             on them]"
-        ),
-        (Some(status), reason) => format!(
-            "[status: {} | renamed without new errors in {checked}, but not everything could be \
-             checked: {}]",
-            status.label(),
-            reason.as_deref().unwrap_or("unknown reason")
-        ),
-    });
+    let reason = summary.reason.as_deref();
+    lines.push(describe_check(
+        "renamed",
+        summary.status,
+        reason,
+        summary.files_checked,
+    ));
     lines.join("\n")
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::lsp::uri::path_to_uri;
+    use crate::tools::edits::{new_path, Applied};
 
     fn edit(line: u32, from: u32, to: u32, text: &str) -> Value {
         json!({
@@ -752,20 +437,22 @@ mod tests {
         let (_tmp, root) = project();
         let uri = |name: &str| path_to_uri(&root.join(name)).unwrap();
         let old = json!({ "changes": { uri("price.ts"): [edit(0, 13, 18, "cost")] } });
-        let plan = Plan::of(&old, &root, "price", "cost").unwrap();
-        assert_eq!(plan.files[0].new, b"export const cost = 1;\r\n");
+        let found = plan(&old, &root, "price", "cost").unwrap();
+        assert_eq!(found.files[0].new, b"export const cost = 1;\r\n");
 
         let new = json!({ "documentChanges": [
             change(&root, "price.ts", vec![edit(0, 13, 18, "cost")]),
             { "kind": "rename", "oldUri": uri("price.ts"), "newUri": uri("cost.ts") },
             change(&root, "cart.ts", vec![edit(0, 9, 14, "cost"), edit(0, 25, 30, "cost")]),
         ] });
-        let plan = Plan::of(&new, &root, "price", "cost").unwrap();
-        assert_eq!(plan.files.len(), 2);
-        let moves = Moves(plan.moves.clone());
-        assert_eq!(moves.new_path(&root.join("price.ts")), root.join("cost.ts"));
+        let found = plan(&new, &root, "price", "cost").unwrap();
+        assert_eq!(found.files.len(), 2);
+        assert_eq!(
+            new_path(&found.moves, &root.join("price.ts")),
+            root.join("cost.ts")
+        );
 
-        let applied = Applied::write(plan).unwrap();
+        let applied = Applied::write(found).unwrap();
         let read = |name: &str| fs::read_to_string(root.join(name)).unwrap_or_default();
         assert_eq!(read("cost.ts"), "export const cost = 1;\r\n");
         assert_eq!(read("cart.ts"), "import { cost } from './cost';\n");
@@ -780,7 +467,7 @@ mod tests {
     fn edits_beyond_the_name_or_the_project_are_refused() {
         let (tmp, root) = project();
         let refuse = |edit: Value| {
-            let err = Plan::of(&edit, &root, "price", "cost").unwrap_err();
+            let err = plan(&edit, &root, "price", "cost").unwrap_err();
             err.to_string()
         };
         let changes = |changes: Vec<Value>| json!({ "documentChanges": changes });
@@ -821,11 +508,11 @@ mod tests {
                 change(&root, "price.ts", vec![edit(0, 13, 18, text)]),
             ] })
         };
-        let plan = Plan::of(&edits("cost"), &root, "price", "cost").unwrap();
+        let found = plan(&edits("cost"), &root, "price", "cost").unwrap();
         let (cart, price) = (root.join("cart.ts"), root.join("price.ts"));
         // Fails at the second file, and restores the first one.
         fs::write(&price, "new").unwrap();
-        assert!(Applied::write(plan).is_err());
+        assert!(Applied::write(found).is_err());
         assert_eq!(
             fs::read_to_string(&cart).unwrap(),
             "import { price } from './price';\n"
@@ -833,8 +520,8 @@ mod tests {
         assert_eq!(fs::read_to_string(&price).unwrap(), "new");
 
         fs::write(&price, "export const price = 1;\r\n").unwrap();
-        let plan = Plan::of(&edits("cost"), &root, "price", "cost").unwrap();
-        let applied = Applied::write(plan).unwrap();
+        let found = plan(&edits("cost"), &root, "price", "cost").unwrap();
+        let applied = Applied::write(found).unwrap();
         fs::write(&cart, "newer").unwrap();
         assert_eq!(applied.undo(), std::slice::from_ref(&cart));
         assert_eq!(fs::read_to_string(&cart).unwrap(), "newer");

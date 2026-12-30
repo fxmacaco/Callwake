@@ -961,6 +961,9 @@ pub mod fake_server {
                             "serverInfo": { "name": "fake-server", "version": "7.1.2" },
                             "capabilities": {
                                 "textDocumentSync": 1,
+                                "workspace": (self.behavior == "analyzes-text").then(|| json!({
+                                    "fileOperations": { "willRename": { "filters": [] } }
+                                })),
                                 "executeCommandProvider": (self.behavior == "reads-once")
                                     .then(|| json!({ "commands": ["typescript.tsserverRequest"] })),
                                 "diagnosticProvider": pull.then(|| json!({
@@ -1119,6 +1122,58 @@ pub mod fake_server {
                         .collect();
                     respond(id, json!({ "documentChanges": changes }));
                 }
+                "textDocument/documentSymbol" if self.behavior == "analyzes-text" => {
+                    let functions = self.functions(uri).into_iter();
+                    let symbols: Vec<Value> = functions
+                        .map(|(name, first, last, at)| {
+                            json!({
+                                "name": name,
+                                "kind": 12,
+                                "range": {
+                                    "start": { "line": first, "character": 0 },
+                                    "end": { "line": last, "character": 1 }
+                                },
+                                "selectionRange": place(first, at, name.len())
+                            })
+                        })
+                        .collect();
+                    respond(id, json!(symbols));
+                }
+                "textDocument/references" | "textDocument/definition"
+                    if self.behavior == "analyzes-text" =>
+                {
+                    let found = self.places_of(uri, &message["params"]["position"]);
+                    let all = method == "textDocument/references";
+                    let found: Vec<Value> = found
+                        .into_iter()
+                        .filter(|(is_definition, _)| all || *is_definition)
+                        .map(|(_, location)| location)
+                        .collect();
+                    respond(id, json!(found));
+                }
+                // Changes the paths in the imports of the files next to it.
+                "workspace/willRenameFiles" => {
+                    let file = &message["params"]["files"][0];
+                    let module = |uri: &Value| {
+                        let (_, name) = uri.as_str().expect("URI").rsplit_once('/').expect("path");
+                        format!("'./{}'", name.trim_end_matches(".ts"))
+                    };
+                    let (old, new) = (module(&file["oldUri"]), module(&file["newUri"]));
+                    let old_uri = file["oldUri"].as_str().expect("URI");
+                    let (folder, _) = old_uri.rsplit_once('/').expect("path");
+                    let mut changes = serde_json::Map::new();
+                    for name in self.files_with(&old) {
+                        let edits: Vec<Value> = self
+                            .occurrences(&name, &old)
+                            .into_iter()
+                            .map(|(line, at)| {
+                                json!({ "range": place(line, at, old.len()), "newText": new })
+                            })
+                            .collect();
+                        changes.insert(format!("{folder}/{name}"), json!(edits));
+                    }
+                    respond(id, json!({ "changes": changes }));
+                }
                 "textDocument/references" if self.loads() => respond(id, self.references(uri)),
                 "textDocument/hover" if self.behavior == "rejects-at-shutdown" => {
                     let contents = format!("hover from server {}", self.instance);
@@ -1246,6 +1301,65 @@ pub mod fake_server {
                 })
                 .collect();
             found.sort();
+            found
+        }
+
+        /// Where `word` is in a file, as pairs of line and column.
+        fn occurrences(&self, name: &str, word: &str) -> Vec<(usize, usize)> {
+            let text = fs::read_to_string(self.root().join(name)).expect("read");
+            let mut found = Vec::new();
+            for (line, text) in text.lines().enumerate() {
+                let places = text.match_indices(word);
+                found.extend(places.map(|(at, _)| (line, at)));
+            }
+            found
+        }
+
+        /// The functions of a document with their first and last lines, and where the names start.
+        fn functions(&self, uri: &str) -> Vec<(String, usize, usize, usize)> {
+            let (_, file) = uri.rsplit_once('/').expect("document URI");
+            let text = fs::read_to_string(self.root().join(file)).expect("read");
+            let lines: Vec<&str> = text.lines().collect();
+            let mut found = Vec::new();
+            for (first, line) in lines.iter().enumerate() {
+                let Some((before, rest)) = line.split_once("function ") else {
+                    continue;
+                };
+                let (name, _) = rest.split_once('(').expect("function");
+                let end = lines[first..].iter().position(|line| line.ends_with('}'));
+                let last = first + end.expect("end of function");
+                found.push((name.to_string(), first, last, before.len() + 9));
+            }
+            found
+        }
+
+        /// The places of the name at `position` in the files next to the document, and whether it
+        /// is defined there.
+        fn places_of(&self, uri: &str, position: &Value) -> Vec<(bool, Value)> {
+            let (folder, file) = uri.rsplit_once('/').expect("document URI");
+            let text = fs::read_to_string(self.root().join(file)).expect("read");
+            let number = |name: &str| position[name].as_u64().expect("position") as usize;
+            let line = text.lines().nth(number("line")).unwrap_or_default();
+            let is_word = |char: char| char.is_alphanumeric() || char == '_';
+            let (before, after) = line.split_at(number("character"));
+            let start = before.rfind(|char| !is_word(char)).map_or(0, |at| at + 1);
+            let end = after.find(|char| !is_word(char)).unwrap_or(after.len());
+            let word = &line[start..before.len() + end];
+            let mut found = Vec::new();
+            for name in self.files_with(word) {
+                let text = fs::read_to_string(self.root().join(&name)).expect("read");
+                let lines: Vec<&str> = text.lines().collect();
+                for (line, at) in self.occurrences(&name, word) {
+                    let (before, after) = lines[line].split_at(at);
+                    let is_whole =
+                        !before.ends_with(is_word) && !after[word.len()..].starts_with(is_word);
+                    if is_whole && !before.contains("//") {
+                        let uri = format!("{folder}/{name}");
+                        let location = json!({ "uri": uri, "range": place(line, at, word.len()) });
+                        found.push((before.ends_with("function "), location));
+                    }
+                }
+            }
             found
         }
 
@@ -1405,6 +1519,13 @@ pub mod fake_server {
         json!({
             "start": { "line": line, "character": 0 },
             "end": { "line": line, "character": 6 }
+        })
+    }
+
+    fn place(line: usize, at: usize, len: usize) -> Value {
+        json!({
+            "start": { "line": line, "character": at },
+            "end": { "line": line, "character": at + len }
         })
     }
 

@@ -2,14 +2,14 @@
 
 Instructions for coding agents and contributors working **on** this repository. To learn how to **use** Callwake in another project, read [skills/callwake/SKILL.md](skills/callwake/SKILL.md).
 
-Callwake is one Rust binary that keeps language servers running between calls. It contains a CLI, a background daemon, an MCP stdio server with six tools (`check`, `impact`, `rename`, `tests`, `context`, `outline`) and a local dashboard. [ARCHITECTURE.md](ARCHITECTURE.md) explains how they work together.
+Callwake is one Rust binary that keeps language servers running between calls. It contains a CLI, a background daemon, an MCP stdio server with nine tools (`check`, `impact`, `context`, `outline`, `rename`, `delete`, `tests`, `review`, `unused`) for its twelve commands and a local dashboard. [ARCHITECTURE.md](ARCHITECTURE.md) explains how they work together.
 
 ## Repo map
 
 | Path | Contents |
 | --- | --- |
 | `src/main.rs`, `src/cli.rs` | Entry point, command line, `doctor`, exit codes |
-| `src/tools/` | The six tools and `hook`: path confinement, requests, text and JSON output. `dependents.rs` finds files by their imports, and `guard.rs` decides whether an agent may finish |
+| `src/tools/` | The twelve commands that are tools, and `hook`: path confinement, requests, text and JSON output. `dependents.rs` finds files by their imports, `edits.rs` changes code and takes it back, `changes.rs` asks git what has changed, and `guard.rs` decides whether an agent may finish |
 | `src/mcp/stdio.rs` | MCP JSON-RPC loop and tool schema |
 | `src/daemon/client.rs` | Connects to the daemon and starts it on demand |
 | `src/daemon/server/` | The daemon: lifecycle, connections, RPC handlers, session pool, checks of Rust (`compile.rs`) |
@@ -79,7 +79,7 @@ Do not break these without discussing it in an issue first.
 2. **No configuration needed.** Servers are discovered in the project, on `PATH` and where `setup` puts them. Configuration may refine this but is never required.
 3. **One persistent daemon per user.** Tools reach language servers through it. Only when a sandbox denies IPC does a request run inside the calling process.
 4. **`stdout` belongs to the payload.** The daemon and the MCP server never print. They use `FileLogger`.
-5. **The MCP schema stays small.** Every client pays for it. `MAX_MCP_SCHEMA_CHARS` (2,600) and `MAX_MCP_SCHEMA_TOKENS` (650) in `src/mcp/stdio.rs` are enforced by tests.
+5. **The MCP schema stays small.** Every client pays for it. `MAX_MCP_SCHEMA_CHARS` (2,120) and `MAX_MCP_SCHEMA_TOKENS` (530) in `src/mcp/stdio.rs` are enforced by tests. Do not raise them for a new feature: let it share a tool, or shorten something else. The same goes for `skills/callwake/SKILL.md`, which an agent reads as a whole.
 6. **Repositories are untrusted.** Programs in a workspace never run unless the user trusts it, a `callwake.toml` cannot name a command that the user has not allowlisted, and requested paths cannot leave the workspace. Start child processes with the environment from `src/environment.rs` and read files of a workspace with `src/daemon/files.rs`, and look for them with `metadata_on_disk` from `src/daemon/root.rs`. Every claim in [docs/SECURITY.md](docs/SECURITY.md) names a test that proves it.
 7. **Incomplete results say so.** Every result of `check` and `hook` states `complete`, `partial`, `stale` or `unavailable` and its scope. Only `complete` may be called clean. The CLI exits with 0, 3, 3 and 1. The other tools end with a warning while a server is loading and exit with 3. JSON has `"indexing": true` for everything incomplete.
 8. **No telemetry, and no network access from the tools.** Only `update`, `doctor` and `ui` contact GitHub, and only `setup` downloads language servers, after it has asked.

@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -32,18 +33,25 @@ use crate::stats::{
     format_stats_table, load_default_ledger, record_tool_invocation, reset_default_ledger,
 };
 use crate::tools::affected::{execute_tests, format_tests_text, TestOutcome};
+use crate::tools::callers::{execute_callers, format_callers_text, DEFAULT_DEPTH};
 use crate::tools::check::{
     execute_check_on, failed_check, format_check_text, resolve_check_target, CheckTarget,
 };
 use crate::tools::claude_hook::execute_claude_hook;
 use crate::tools::context::{execute_context, format_context_text};
+use crate::tools::delete::{execute_delete, format_delete_text};
+use crate::tools::edits::ChangeOutcome;
+use crate::tools::find::{execute_find, format_find_text, DEFAULT_LINES};
 use crate::tools::hook::execute_hook;
 use crate::tools::impact::{
     execute_impact, format_impact_text, ImpactOptions, DEFAULT_IMPACT_LIMIT,
 };
+use crate::tools::move_file::{execute_move, format_move_text};
 use crate::tools::outline::{execute_outline, format_outline_text};
 use crate::tools::path_filter::split_patterns;
 use crate::tools::rename::{execute_rename, format_rename_text, RenameOutcome};
+use crate::tools::review::{execute_review, format_review_text, DEFAULT_BASE};
+use crate::tools::unused::{execute_unused, format_unused_text};
 use crate::tools::{ToolBackend, INDEXING_WARNING};
 use crate::ui::{run_ui_server, DEFAULT_UI_PORT};
 use crate::update::{is_newer, passive_latest_version, run_update};
@@ -91,14 +99,34 @@ pub enum Commands {
     /// Rename a symbol in the whole project, unless that leads to new errors.
     Rename(RenameArgs),
 
+    /// Move a file or give it another name, and change what imports it, unless that leads to new
+    /// errors.
+    Move(MoveArgs),
+
+    /// Delete a function or type with its comments, unless it is still used.
+    Delete(DeleteArgs),
+
+    /// List functions, types and constants that nothing in the project uses.
+    Unused(UnusedArgs),
+
     /// Find the tests that depend on changed files, and run only those.
     Tests(TestsArgs),
+
+    /// Review everything that was changed since the last commit: which functions, who uses them,
+    /// errors, and which tests to run.
+    Review(ReviewArgs),
 
     /// Inspect hover signature, definition, and surrounding context for a symbol.
     Context(SymbolQueryArgs),
 
     /// List compact document symbols and line ranges for a file.
     Outline(OutlineArgs),
+
+    /// Find where something is defined by its name alone, and show its code.
+    Find(FindArgs),
+
+    /// Show who calls a function, who calls those, and so on, as a tree.
+    Callers(CallersArgs),
 
     /// Post-edit hook that states whether the file was checked and lists its errors.
     Hook(HookArgs),
@@ -174,6 +202,10 @@ pub struct CheckArgs {
     #[arg(long)]
     pub dependents: bool,
 
+    /// Also list hints, which are suggestions and not problems. Otherwise, they are only counted.
+    #[arg(long)]
+    pub hints: bool,
+
     /// Output structured JSON.
     #[arg(long)]
     pub json: bool,
@@ -247,6 +279,55 @@ pub struct RenameArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct MoveArgs {
+    /// Path to a source file.
+    pub from: PathBuf,
+
+    /// New path, or a directory. Missing directories are created.
+    pub to: PathBuf,
+
+    /// Only show what would change.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output structured JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DeleteArgs {
+    /// Path to the source file that defines the symbol.
+    pub file: PathBuf,
+
+    /// Name of the function, type or constant.
+    pub symbol: String,
+
+    /// Optional 1-based line hint to disambiguate multiple occurrences.
+    #[arg(long)]
+    pub line: Option<u32>,
+
+    /// Only show who uses it, or what would be deleted.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output structured JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UnusedArgs {
+    /// Source file or directory to look at. Uses are searched in the whole project.
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
+
+    /// Output structured JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct TestsArgs {
     /// Paths to the changed source files.
     #[arg(required = true)]
@@ -265,6 +346,52 @@ pub struct TestsArgs {
 pub struct OutlineArgs {
     /// Path to the source file to outline.
     pub file: PathBuf,
+
+    /// Output structured JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct FindArgs {
+    /// Name of a function, type or anything else, optionally with what it is in: Cart.total.
+    pub name: String,
+
+    /// Only look in this directory or file.
+    #[arg(long)]
+    pub path: Option<PathBuf>,
+
+    /// Maximum number of lines of code to show.
+    #[arg(long, default_value_t = DEFAULT_LINES)]
+    pub lines: usize,
+
+    /// Output structured JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CallersArgs {
+    #[command(flatten)]
+    pub query: SymbolQueryArgs,
+
+    /// How many levels of callers to show, at most 8.
+    #[arg(long, default_value_t = DEFAULT_DEPTH)]
+    pub depth: usize,
+}
+
+#[derive(Debug, Args)]
+pub struct ReviewArgs {
+    /// Only review changes in this directory or file.
+    pub path: Option<PathBuf>,
+
+    /// Commit or branch to compare with.
+    #[arg(long, default_value = DEFAULT_BASE)]
+    pub base: String,
+
+    /// Run the affected tests, which needs the project to be in trusted_workspaces.
+    #[arg(long)]
+    pub run: bool,
 
     /// Output structured JSON.
     #[arg(long)]
@@ -449,9 +576,15 @@ pub async fn run() -> Result<ExitCode> {
         Commands::Check(args) => return handle_check(args).await,
         Commands::Impact(args) => return handle_impact(args).await,
         Commands::Rename(args) => return handle_rename(args).await,
+        Commands::Move(args) => return handle_move(args).await,
+        Commands::Delete(args) => return handle_delete(args).await,
+        Commands::Unused(args) => return handle_unused(args).await,
         Commands::Tests(args) => return handle_tests(args).await,
+        Commands::Review(args) => return handle_review(args).await,
         Commands::Context(args) => return handle_context(args).await,
         Commands::Outline(args) => return handle_outline(args).await,
+        Commands::Find(args) => return handle_find(args).await,
+        Commands::Callers(args) => return handle_callers(args).await,
         Commands::Mcp => run_mcp_stdio().await,
         Commands::Daemon(args) => handle_daemon(args).await,
         Commands::Status(args) => handle_status(args.json).await,
@@ -778,7 +911,7 @@ async fn handle_check(args: CheckArgs) -> Result<ExitCode> {
         let cwd = std::env::current_dir().ok();
         Ok(format_check_text(summary, cwd.as_deref()))
     };
-    let (target, summary) = match run_check(&backend, args.path.as_deref(), args.dependents).await {
+    let (target, summary) = match run_check(&backend, &args).await {
         Ok(checked) => checked,
         Err(err) => {
             // The caller may only look at the output, which has to tell this from a result.
@@ -801,11 +934,11 @@ async fn handle_check(args: CheckArgs) -> Result<ExitCode> {
 
 async fn run_check(
     backend: &ToolBackend,
-    path: Option<&std::path::Path>,
-    dependents: bool,
+    args: &CheckArgs,
 ) -> Result<(CheckTarget, DiagnosticsSummary)> {
-    let mut target = resolve_check_target(path)?;
-    if dependents {
+    let mut target = resolve_check_target(args.path.as_deref())?;
+    target.with_hints = args.hints;
+    if args.dependents {
         target = target.with_dependents();
     }
     let summary = execute_check_on(backend, &target).await?;
@@ -838,6 +971,99 @@ async fn handle_impact(args: ImpactArgs) -> Result<ExitCode> {
     Ok(print_result(&output, args.json, summary.indexing))
 }
 
+/// Waits for a tool that changes files. Returns `None` if the user stops it, which puts all files
+/// back.
+async fn unless_interrupted<T>(change: impl Future<Output = Result<T>>) -> Result<Option<T>> {
+    tokio::select! {
+        summary = change => summary.map(Some),
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!("interrupted, all files are as before");
+            Ok(None)
+        }
+    }
+}
+
+/// Returns the exit code of a tool that changes files. `status` tells how far that was checked.
+fn change_exit_code(outcome: ChangeOutcome, status: Option<CheckStatus>) -> ExitCode {
+    match (outcome, status) {
+        (ChangeOutcome::Undone, _) => ExitCode::FAILURE,
+        (_, None | Some(CheckStatus::Complete)) => ExitCode::SUCCESS,
+        _ => ExitCode::from(EXIT_INCOMPLETE),
+    }
+}
+
+async fn handle_move(args: MoveArgs) -> Result<ExitCode> {
+    let backend = ToolBackend::cli();
+    let started = Instant::now();
+    let change = execute_move(&backend, &args.from, &args.to, args.dry_run);
+    let Some(summary) = unless_interrupted(change).await? else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_move_text(&summary)
+    };
+    println!("{output}");
+    let moved = match summary.outcome {
+        ChangeOutcome::Done => &args.to,
+        _ => &args.from,
+    };
+    record_tool_invocation(
+        "move",
+        Some(moved),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
+    Ok(change_exit_code(summary.outcome, summary.status))
+}
+
+async fn handle_delete(args: DeleteArgs) -> Result<ExitCode> {
+    let backend = ToolBackend::cli();
+    let started = Instant::now();
+    let (file, symbol) = (&args.file, &args.symbol);
+    let change = execute_delete(&backend, file, symbol, args.line, args.dry_run);
+    let Some(summary) = unless_interrupted(change).await? else {
+        return Ok(ExitCode::FAILURE);
+    };
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_delete_text(&summary)
+    };
+    println!("{output}");
+    record_tool_invocation(
+        "delete",
+        Some(&args.file),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
+    Ok(change_exit_code(summary.outcome, summary.status))
+}
+
+async fn handle_unused(args: UnusedArgs) -> Result<ExitCode> {
+    let backend = ToolBackend::cli();
+    let started = Instant::now();
+    let summary = execute_unused(&backend, &args.path).await?;
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_unused_text(&summary)
+    };
+    println!("{output}");
+    record_tool_invocation(
+        "unused",
+        Some(&args.path),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
+    Ok(if summary.is_complete() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_INCOMPLETE)
+    })
+}
+
 async fn handle_rename(args: RenameArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
@@ -849,13 +1075,8 @@ async fn handle_rename(args: RenameArgs) -> Result<ExitCode> {
         args.line,
         args.dry_run,
     );
-    let summary = tokio::select! {
-        summary = rename => summary?,
-        // Dropping it puts all files back.
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("interrupted, all files are as before");
-            return Ok(ExitCode::FAILURE);
-        }
+    let Some(summary) = unless_interrupted(rename).await? else {
+        return Ok(ExitCode::FAILURE);
     };
     let output = if args.json {
         serde_json::to_string_pretty(&summary)?
@@ -899,6 +1120,32 @@ async fn handle_tests(args: TestsArgs) -> Result<ExitCode> {
     })
 }
 
+async fn handle_review(args: ReviewArgs) -> Result<ExitCode> {
+    let backend = ToolBackend::cli();
+    let started = Instant::now();
+    let review = execute_review(&backend, args.path.as_deref(), &args.base, args.run);
+    let summary = Box::pin(review).await?;
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_review_text(&summary)
+    };
+    println!("{output}");
+    record_tool_invocation(
+        "review",
+        summary.files.first().map(|file| Path::new(&file.path)),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
+    Ok(if summary.has_failed() {
+        ExitCode::FAILURE
+    } else if summary.is_complete() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(EXIT_INCOMPLETE)
+    })
+}
+
 async fn handle_context(args: SymbolQueryArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
@@ -915,6 +1162,50 @@ async fn handle_context(args: SymbolQueryArgs) -> Result<ExitCode> {
         output.len() as u64 + 1,
     );
     Ok(print_result(&output, args.json, summary.indexing))
+}
+
+async fn handle_find(args: FindArgs) -> Result<ExitCode> {
+    let backend = ToolBackend::cli();
+    let started = Instant::now();
+    let find = execute_find(&backend, &args.name, args.path.as_deref(), args.lines);
+    let summary = Box::pin(find).await?;
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_find_text(&summary)
+    };
+    record_tool_invocation(
+        "find",
+        summary.first_file(),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
+    Ok(print_result(&output, args.json, summary.indexing))
+}
+
+async fn handle_callers(args: CallersArgs) -> Result<ExitCode> {
+    let backend = ToolBackend::cli();
+    let started = Instant::now();
+    let SymbolQueryArgs {
+        file,
+        symbol,
+        line,
+        json,
+    } = args.query;
+    let callers = execute_callers(&backend, &file, &symbol, line, args.depth);
+    let summary = Box::pin(callers).await?;
+    let output = if json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_callers_text(&summary)
+    };
+    record_tool_invocation(
+        "callers",
+        Some(&file),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
+    Ok(print_result(&output, json, summary.indexing))
 }
 
 async fn handle_outline(args: OutlineArgs) -> Result<ExitCode> {

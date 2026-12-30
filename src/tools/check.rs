@@ -40,6 +40,9 @@ pub struct CheckTarget {
     /// Most diagnostics in the result. Of every single file, there are never more than
     /// [`MAX_DIAGNOSTICS_CAP`].
     pub max_diagnostics: usize,
+    /// Hints are suggestions of a server, such as another module format. They are only counted
+    /// unless somebody asks for them.
+    pub with_hints: bool,
 }
 
 impl CheckTarget {
@@ -57,6 +60,7 @@ impl CheckTarget {
                 truncated: self.truncated || target.truncated,
                 path: self.path,
                 skipped: self.skipped,
+                with_hints: self.with_hints,
                 ..target
             },
             None => self,
@@ -80,6 +84,7 @@ impl CheckTarget {
             truncated: found.truncated,
             time_limit: DIRECTORY_LIMIT,
             max_diagnostics: MAX_DIAGNOSTICS_CAP,
+            with_hints: false,
         })
     }
 
@@ -125,6 +130,7 @@ pub fn resolve_check_target_from(dir: &Path, raw: &Path) -> Result<CheckTarget> 
             truncated: false,
             time_limit: DIRECTORY_LIMIT,
             max_diagnostics: MAX_DIAGNOSTICS_CAP,
+            with_hints: false,
         });
     }
 
@@ -149,6 +155,7 @@ pub fn resolve_check_target_from(dir: &Path, raw: &Path) -> Result<CheckTarget> 
             truncated: found.truncated,
             time_limit: DIRECTORY_LIMIT,
             max_diagnostics: MAX_DIAGNOSTICS_CAP,
+            with_hints: false,
         });
     }
 
@@ -194,7 +201,8 @@ async fn check_unit(
     let mut params = json!({
         "file": unit.file().display().to_string(),
         "workspace_root": target.workspace_root.display().to_string(),
-        "workspace_wide": unit.whole_project
+        "workspace_wide": unit.whole_project,
+        "hints": target.with_hints
     });
     if unit.whole_project {
         if target.kind == ScopeKind::Directory {
@@ -292,6 +300,7 @@ impl Merged {
             incomplete.3 += affected;
         }
         self.summary.total_count += part.total_count;
+        self.summary.hidden_hints += part.hidden_hints;
         self.summary.diagnostics.extend(part.diagnostics);
         self.summary.errors_elsewhere += part.errors_elsewhere;
         if self.summary.first_error_elsewhere.is_none() {
@@ -409,13 +418,25 @@ pub fn enforce_check_cap(summary: &mut DiagnosticsSummary) {
 pub fn format_check_text(summary: &DiagnosticsSummary, cwd: Option<&Path>) -> String {
     let mut lines = Vec::with_capacity(summary.diagnostics.len() + 4);
     if summary.diagnostics.is_empty() && summary.is_complete() {
-        lines.push("No diagnostics.".to_string());
+        let nothing = if summary.hidden_hints > 0 {
+            "No errors or warnings."
+        } else {
+            "No diagnostics."
+        };
+        lines.push(nothing.to_string());
     }
     for diag in &summary.diagnostics {
         lines.push(format_diagnostic_line(diag, cwd));
     }
     if let Some(notice) = &summary.overflow_notice {
         lines.push(notice.clone());
+    }
+    if summary.hidden_hints > 0 {
+        let count = summary.hidden_hints;
+        let noun = if count == 1 { "hint" } else { "hints" };
+        lines.push(format!(
+            "[{count} {noun} not shown, only with the option hints]"
+        ));
     }
     if let Some(note) = describe_errors_elsewhere(summary, cwd) {
         lines.push(format!("[note: {note}]"));
@@ -453,6 +474,11 @@ pub(crate) fn describe_scope(scope: &CheckScope, cwd: Option<&Path>) -> String {
         ScopeKind::Dependents => {
             let (checked, total) = (scope.files_checked, scope.files_total);
             let files = describe_files(total);
+            if scope.path.is_empty() {
+                return format!(
+                    "{checked} of {files}: the changed ones and all that depend on them"
+                );
+            }
             format!("{checked} of {files}, which are {path} and all that depend on it")
         }
     }
@@ -554,6 +580,7 @@ mod tests {
             truncated: false,
             time_limit: DIRECTORY_LIMIT,
             max_diagnostics: MAX_DIAGNOSTICS_CAP,
+            with_hints: false,
         }
     }
 

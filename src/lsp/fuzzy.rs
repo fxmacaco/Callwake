@@ -142,6 +142,173 @@ pub fn is_mentioned(content: &str, symbol: &str) -> bool {
         && (content.contains(symbol) || content.to_lowercase().contains(&symbol.to_lowercase()))
 }
 
+/// How a document mentions an identifier, in ascending order of how much it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Mention {
+    /// Only in comments or strings.
+    Text,
+    /// It is used in the code.
+    Use,
+    /// It looks like the code defines it.
+    Definition,
+}
+
+/// Returns how `content` mentions `symbol` at most, and the zero-based line of the first place that
+/// does so. Unlike a server, this only looks at the words around it.
+pub fn strongest_mention(
+    content: &str,
+    symbol: &str,
+    language: Language,
+) -> Option<(Mention, u32)> {
+    if !content.contains(symbol) {
+        return None;
+    }
+    let source = Source::new(content, language);
+    let code: Vec<&str> = source.code.split('\n').collect();
+    let mentions = source.occurrences(symbol).into_iter().map(|occurrence| {
+        let at = occurrence.at;
+        let line = code.get(at.line as usize).copied().unwrap_or_default();
+        let mention = if !occurrence.in_code {
+            Mention::Text
+        } else if occurrence.is_declaration
+            || looks_like_typed_function(line, at.byte_col, at.byte_col + symbol.len(), language)
+        {
+            Mention::Definition
+        } else {
+            Mention::Use
+        };
+        (mention, at.line)
+    });
+    mentions.min_by_key(|(mention, line)| (std::cmp::Reverse(*mention), *line))
+}
+
+/// Words that can stand where the heuristics expect a name.
+const KEYWORDS: &[&str] = &[
+    "abstract",
+    "async",
+    "await",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "constexpr",
+    "def",
+    "default",
+    "do",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "extern",
+    "final",
+    "fn",
+    "for",
+    "func",
+    "function",
+    "get",
+    "if",
+    "impl",
+    "import",
+    "inline",
+    "interface",
+    "let",
+    "match",
+    "mod",
+    "mut",
+    "new",
+    "operator",
+    "override",
+    "private",
+    "protected",
+    "pub",
+    "public",
+    "readonly",
+    "return",
+    "set",
+    "static",
+    "struct",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "trait",
+    "try",
+    "type",
+    "typedef",
+    "typename",
+    "union",
+    "unsafe",
+    "using",
+    "var",
+    "virtual",
+    "void",
+    "volatile",
+    "while",
+    "with",
+    "yield",
+];
+
+/// Returns the names that `content` seems to define, with their zero-based lines. Unlike a server,
+/// this also works for a part of a file.
+pub fn defined_names(content: &str, language: Language) -> Vec<(String, u32)> {
+    let code = mask_non_code(content, language);
+    let mut names = Vec::new();
+    let mut line_start = 0;
+    for (index, line) in (0u32..).zip(code.split('\n')) {
+        let mut rest = 0;
+        while let Some(start) = line[rest..].find(is_ident_char).map(|at| rest + at) {
+            let length = line[start..].find(|c| !is_ident_char(c));
+            let end = length.map_or(line.len(), |length| start + length);
+            rest = end;
+            let name = &line[start..end];
+            if name.starts_with(|c: char| c.is_ascii_digit()) || KEYWORDS.contains(&name) {
+                continue;
+            }
+            let is_member = || {
+                is_script(language)
+                    && looks_like_member(&code, line_start + start, line_start + end)
+            };
+            if looks_like_declaration(line, start)
+                || looks_like_typed_function(line, start, end, language)
+                || is_member()
+            {
+                names.push((name.to_string(), index));
+            }
+        }
+        line_start += line.len() + 1;
+    }
+    names
+}
+
+/// Returns true if the identifier at `start..end` of `line` comes after a type and before
+/// parameters, like `total` in `static int total(Cart cart)`.
+fn looks_like_typed_function(line: &str, start: usize, end: usize, language: Language) -> bool {
+    /// They are followed by an expression and not by a name.
+    const NO_TYPES: &[&str] = &[
+        "return", "new", "else", "throw", "case", "do", "goto", "delete", "assert", "yield",
+    ];
+    let before = line[..start].trim_end();
+    let after = line[end..].trim_start();
+    if language == Language::Go {
+        // `func (c *Cart) total(`
+        return before.starts_with("func (") && before.ends_with(')');
+    }
+    if !matches!(language, Language::Java | Language::C | Language::Cpp) {
+        return false;
+    }
+    // `Cart::total` belongs to a type as well.
+    let before = before
+        .strip_suffix("::")
+        .map_or(before, |class| class.trim_end_matches(is_ident_char));
+    let before = before.trim_end().trim_end_matches(['*', '&', ' ']);
+    let word = before.rsplit(|c| !is_ident_char(c)).next();
+    let is_type = before.ends_with(['>', ']'])
+        || word.is_some_and(|word| !word.is_empty() && !NO_TYPES.contains(&word));
+    is_type && after.starts_with('(')
+}
+
 fn best_occurrence<'a>(
     occurrences: impl IntoIterator<Item = &'a Occurrence>,
     line_hint: Option<u32>,
@@ -330,10 +497,12 @@ fn looks_like_declaration(line: &str, byte_col: usize) -> bool {
         "async",
     ];
 
-    prefix
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .next_back()
-        .is_some_and(|tok| DECL_KEYWORDS.contains(&tok))
+    let word = prefix
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    // Not the lifetime in `&'static str`.
+    DECL_KEYWORDS.contains(&word) && !prefix.ends_with("'static")
 }
 
 /// Returns true if the identifier at `start..end` of the masked TypeScript or JavaScript
@@ -432,6 +601,58 @@ export const run = (router: Router<any>) => {
   router.match('GET', '/')
 }
 ";
+
+    #[test]
+    fn definitions_are_told_from_uses() {
+        use Language::{Cpp, Go, Java, Python, TypeScript};
+        let mention = |text: &str, language| strongest_mention(text, "total", language);
+        for (text, language) in [
+            ("  public static int total(Cart cart) {", Java),
+            ("List<String> total() {", Java),
+            ("char *total(void);", Cpp),
+            ("int Cart::total() const {", Cpp),
+            ("def total(cart):", Python),
+            ("func (c *Cart) total() int {", Go),
+            ("export const total = 1", TypeScript),
+            ("class A {\n total(a: B): C {\n }\n}", TypeScript),
+        ] {
+            let found = mention(text, language).map(|(mention, _)| mention);
+            assert_eq!(found, Some(Mention::Definition), "{text}");
+        }
+        for (text, language) in [
+            ("  return total(cart);", Java),
+            ("  int a = total(cart);", Java),
+            ("  cart.total(cart);", Cpp),
+            ("total(cart)", Python),
+            ("cart.total()", TypeScript),
+        ] {
+            assert_eq!(mention(text, language), Some((Mention::Use, 0)), "{text}");
+        }
+        assert_eq!(mention("\n// total\n", Java), Some((Mention::Text, 1)));
+        assert_eq!(mention("subtotal totals", Java), None);
+    }
+
+    #[test]
+    fn names_that_a_part_of_a_file_defines_are_found() {
+        use Language::{Java, Python, Rust, TypeScript};
+        let names = |text: &str, language| {
+            let names = defined_names(text, language).into_iter();
+            names.map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names("export default async function run(a) {", TypeScript),
+            ["run"]
+        );
+        assert_eq!(
+            names("  if (a) {\n  }\n  load(a) {\n", TypeScript),
+            ["load"]
+        );
+        assert_eq!(names("pub(crate) fn a() {}\n// fn b\n", Rust), ["a"]);
+        assert_eq!(names("@Override public int size() {", Java), ["size"]);
+        assert_eq!(names("return new Box(1);\n if (a) {", Java), [""; 0]);
+        let found = defined_names("\nclass A:\n    async def b(self):\n", Python);
+        assert_eq!(found, [("A".to_string(), 1), ("b".to_string(), 2)]);
+    }
 
     /// One-based line and column of the text fallback.
     fn locate(code: &str, symbol: &str, language: Language) -> Option<(u32, u32)> {
@@ -587,6 +808,13 @@ function greet() { return 'hi'; }
             locate(one_line, "match", Language::JavaScript),
             Some((1, 21))
         );
+    }
+
+    #[test]
+    fn lifetimes_are_not_declarations() {
+        let text = "static WORDS: Cell<&'static str> = f();\n";
+        let names = defined_names(text, Language::Rust);
+        assert_eq!(names, [("WORDS".to_string(), 0)]);
     }
 
     #[test]

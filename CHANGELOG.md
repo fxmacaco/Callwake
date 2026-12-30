@@ -6,6 +6,38 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-29
+
+Callwake now helps with a change from start to end: it finds code by its name, shows who calls it, moves files and deletes what nothing uses, and sums up everything before a commit. It runs the tests of Java, C and C++ projects, and Java no longer starts with a long wait.
+
+### Upgrading
+
+- `move` and `delete` change code, like `rename`. They only do so when they are called, and clients that ask before such tools run will ask for them. The MCP tool `rename` can now move a file, so look at your settings if you have allowed it for good.
+- `check` no longer lists hints, such as an unused variable, but counts them. `--hints` brings them back.
+
+### Added
+
+- **`callwake review`** and the MCP tool `review` sum up what was changed since the last commit: which functions, how often they are used, whether a signature is different, errors in the changed files and all that depend on them, and which tests to run.
+- **`callwake find`** shows where something is defined, with its code, from the name alone. For MCP, this is `context` without a file.
+- **`callwake callers`** shows who calls a function, who calls those, and so on. For MCP, this is `impact` with `depth`.
+- **`callwake move`** moves a file or gives it another name, and updates what imports it. New errors undo everything. For MCP, this is `rename` without a symbol.
+- **`callwake delete`** and the MCP tool `delete` delete a function, type or constant with its comments. If something still uses it, they list the uses instead.
+- **`callwake unused`** and the MCP tool `unused` list functions, types and constants that nothing uses, or only tests.
+- `callwake tests --run` runs tests of Java with Gradle or Maven, and of C and C++ with CMake and `ctest`.
+- `callwake check --hints`, and `hints` for the MCP tool.
+- The MCP tools accept a place such as `src/cart.ts:12` as the file, like reports name it.
+
+### Changed
+
+- With the hooks of Claude Code, the server for Java starts when you send a message, not at the first check. In a Gradle project, that check took 0.6 s instead of 25 s.
+- Agents have less to read. The nine MCP tools take about 529 tokens instead of 635 for six, because they are described in fewer words, and options that are rarely needed work without being listed. The skill has a third of its former length.
+- The rules that `install --with-rules` adds are shorter and mention the new tools.
+- A failed run of `callwake tests` leaves out the lines of a stack trace that belong to libraries.
+
+### Fixed
+
+- Headers (`.h`) of C++ projects without `compile_commands.json` were checked as Objective-C++, so that correct code was reported as an error, such as `BOOL` of Windows.
+
 ## [1.0.0] - 2026-12-28
 
 Callwake no longer only reports. It keeps Claude Code from finishing while its edits leave errors behind, renames symbols and takes that back if something breaks, and runs only the tests that a change affects. Java, C and C++ join the languages, and one command sets up everything.

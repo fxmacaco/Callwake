@@ -18,12 +18,11 @@ pub fn managed_rules_block() -> String {
 ## Code Intelligence (callwake)\n\
 \n\
 Prefer `callwake` MCP tools over whole-project type-checks between edits and over broad text searches:\n\
-- Use `check` after edits for the diagnostics of a file or directory (top 20, errors first). Only `status: complete` without errors means clean, and only for the scope it names. Repeat on `partial` or `stale`, and run the project's own checker on `unavailable` and before you finish.\n\
-- Use `impact` before changing a symbol to inspect call sites and references.\n\
-- Use `rename` to rename a symbol in the whole project. It undoes everything if that leads to new errors.\n\
-- Use `tests` to find and run only the tests that depend on changed files.\n\
-- Use `context` to inspect a symbol's type signature and definition without reading entire external files.\n\
-- Use `outline` to inspect file structure and line ranges before reading large source files.\n\
+- Use `check` after edits. Only `status: complete` without errors means clean, and only for the scope it names. Otherwise repeat it, or run the project's own checker.\n\
+- Use `impact` before changing a symbol, and `review` before a commit.\n\
+- Use `context` to get the code and type of a symbol, and `outline` before reading a large file.\n\
+- Use `rename` to rename a symbol or move a file, and `delete` to remove unused code.\n\
+- Use `tests` to run only the tests that depend on changed files.\n\
 {RULES_END_MARKER}"
     )
 }

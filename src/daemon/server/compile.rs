@@ -45,6 +45,7 @@ pub(super) struct CompilerQuery {
     pub(super) whole_workspace: bool,
     /// All files that the result has to cover. `None` if the client does not name them.
     pub(super) files: Option<Vec<PathBuf>>,
+    pub(super) with_hints: bool,
 }
 
 impl CompilerQuery {
@@ -115,7 +116,13 @@ impl DaemonState {
                 return Ok(summary);
             };
 
-            let mut summary = summarize(&report.store, true, target, report.verdict.clone());
+            let mut summary = summarize(
+                &report.store,
+                true,
+                target,
+                query.with_hints,
+                report.verdict.clone(),
+            );
             if summary.is_complete() {
                 match query.files.clone() {
                     Some(files) => {

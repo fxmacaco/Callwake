@@ -133,6 +133,19 @@ const TESTS: &[(&str, fn())] = &[
         rename_that_breaks_something_is_undone,
     ),
     (
+        "moving_a_file_updates_its_imports",
+        moving_a_file_updates_its_imports,
+    ),
+    ("only_unused_code_is_deleted", only_unused_code_is_deleted),
+    (
+        "code_is_found_by_its_name_and_its_users",
+        code_is_found_by_its_name_and_its_users,
+    ),
+    (
+        "review_tells_what_uncommitted_changes_do",
+        review_tells_what_uncommitted_changes_do,
+    ),
+    (
         "affected_tests_are_named_and_only_run_in_trusted_projects",
         affected_tests_are_named_and_only_run_in_trusted_projects,
     ),
@@ -976,6 +989,140 @@ fn rename_that_breaks_something_is_undone() {
     let read = |path: &Path| fs::read_to_string(path).expect("read file");
     assert_eq!(read(&lib), "export const price = 1;\n");
     assert_eq!(read(&main), "import { price } from './lib';\n");
+}
+
+fn moving_a_file_updates_its_imports() {
+    let workspace = Workspace::new("analyzes-text");
+    let lib_text = "export function price() {\n  return 1;\n}\n";
+    let main_text = "import { price } from './lib';\r\nprice();\r\n";
+    let lib = workspace.write("lib.ts", lib_text);
+    let main = workspace.write("main.ts", main_text);
+    workspace.write("README.md", "See lib.ts\n");
+    let cli = Cli::new(&workspace);
+    let read = |path: &Path| fs::read_to_string(path).expect("read file");
+
+    let plan = cli.run(&["move", "lib.ts", "shop.ts", "--dry-run"]);
+    assert_eq!(plan.status.code(), Some(0), "{plan:?}");
+    assert!(
+        stdout(&plan).starts_with("Would move lib.ts -> shop.ts"),
+        "{plan:?}"
+    );
+    assert_eq!(
+        (read(&lib), read(&main)),
+        (lib_text.into(), main_text.into())
+    );
+
+    // This name is an error for the server, like `broken` in a file.
+    let undone = cli.run(&["move", "lib.ts", "broken.ts"]);
+    assert_eq!(undone.status.code(), Some(1), "{undone:?}");
+    assert!(stdout(&undone).ends_with("[status: undone]"), "{undone:?}");
+    assert_eq!(
+        (read(&lib), read(&main)),
+        (lib_text.into(), main_text.into())
+    );
+    assert!(!workspace.root().join("broken.ts").exists());
+
+    let moved = cli.run(&["move", "lib.ts", "shop.ts"]);
+    assert_eq!(moved.status.code(), Some(0), "{moved:?}");
+    let text = stdout(&moved);
+    assert!(text.starts_with("Moved lib.ts -> shop.ts"), "{text}");
+    assert!(text.contains("README.md"), "{text}");
+    assert!(!lib.exists());
+    assert_eq!(read(&workspace.root().join("shop.ts")), lib_text);
+    assert_eq!(read(&main), main_text.replace("./lib", "./shop"));
+
+    let taken = cli.run(&["move", "shop.ts", "main.ts"]);
+    assert_eq!(taken.status.code(), Some(1), "{taken:?}");
+    assert_eq!(read(&main), main_text.replace("./lib", "./shop"));
+}
+
+const SHOP: &str = "export function price() {\n  return rate();\n}\n\nfunction rate() {\n  \
+                    return 2;\n}\n\n// Nobody needs it.\nfunction old() {\n  return 3;\n}\n";
+
+fn only_unused_code_is_deleted() {
+    let workspace = Workspace::new("analyzes-text");
+    let shop = workspace.write("shop.ts", SHOP);
+    workspace.write("main.ts", "import { price } from './shop';\nprice();\n");
+    let cli = Cli::new(&workspace);
+    let read = |path: &Path| fs::read_to_string(path).expect("read file");
+
+    let unused = cli.run(&["unused"]);
+    assert_eq!(unused.status.code(), Some(0), "{unused:?}");
+    let text = stdout(&unused);
+    assert!(text.contains("shop.ts:9-12  fn old"), "{text}");
+    assert!(!text.contains("price") && !text.contains("rate"), "{text}");
+
+    let used = cli.run(&["delete", "shop.ts", "rate"]);
+    assert_eq!(used.status.code(), Some(1), "{used:?}");
+    assert!(stdout(&used).contains("shop.ts:2"), "{used:?}");
+    assert_eq!(read(&shop), SHOP);
+
+    let plan = cli.run(&["delete", "shop.ts", "old", "--dry-run"]);
+    assert_eq!(plan.status.code(), Some(0), "{plan:?}");
+    assert_eq!(read(&shop), SHOP);
+
+    let deleted = cli.run(&["delete", "shop.ts", "old"]);
+    assert_eq!(deleted.status.code(), Some(0), "{deleted:?}");
+    let (kept, _) = SHOP.split_once("\n// Nobody").expect("comment");
+    assert_eq!(read(&shop), kept);
+}
+
+fn code_is_found_by_its_name_and_its_users() {
+    let workspace = Workspace::new("analyzes-text");
+    workspace.write("shop.ts", SHOP);
+    workspace.write(
+        "main.ts",
+        "import { price } from './shop';\nfunction total() {\n  return price();\n}\ntotal();\n",
+    );
+    let cli = Cli::new(&workspace);
+    let found = cli.run(&["find", "rate"]);
+    assert_eq!(found.status.code(), Some(0), "{found:?}");
+    let text = stdout(&found);
+    assert!(text.contains("shop.ts:L5-L7"), "{text}");
+    assert!(
+        text.contains("return 2;") && !text.contains("return 3;"),
+        "{text}"
+    );
+
+    let callers = cli.run(&["callers", "shop.ts", "rate"]);
+    assert_eq!(callers.status.code(), Some(0), "{callers:?}");
+    let text = stdout(&callers);
+    let at = |name: &str| {
+        text.find(name)
+            .unwrap_or_else(|| panic!("no {name}: {text}"))
+    };
+    assert!(at("price") < at("total"), "{text}");
+}
+
+fn review_tells_what_uncommitted_changes_do() {
+    let workspace = Workspace::new("analyzes-text");
+    workspace.write("shop.ts", SHOP);
+    workspace.write("main.ts", "import { price } from './shop';\nprice();\n");
+    let git = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        git.args(["-c", "user.name=test", "-c", "user.email=test@example.com"]);
+        git.args(["-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]);
+        let output = git.args(args).current_dir(workspace.root()).output();
+        let output = output.expect("run git");
+        assert!(output.status.success(), "{output:?}");
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "shop.ts", "main.ts"]);
+    git(&["commit", "--quiet", "-m", "first"]);
+    let cli = Cli::new(&workspace);
+    workspace.write("shop.ts", &SHOP.replace("rate();", "rate() * 2;"));
+    let review = stdout(&cli.run(&["review"]));
+    assert!(
+        review.contains("changed fn price (L1-L3), used once"),
+        "{review}"
+    );
+    assert!(!review.contains("old"), "{review}");
+
+    workspace.write("shop.ts", &SHOP.replace("return 2;", "return broken;"));
+    let review = cli.run(&["review"]);
+    // A complete result, like that of `check`.
+    assert_eq!(review.status.code(), Some(0), "{review:?}");
+    assert!(stdout(&review).contains("shop.ts is broken"), "{review:?}");
 }
 
 fn affected_tests_are_named_and_only_run_in_trusted_projects() {

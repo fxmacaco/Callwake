@@ -4,7 +4,7 @@
 
 *Trace a symbol from definition to use.*
 
-Which files call this function? Where is its return type defined? Callwake keeps language servers running between queries so your editor or coding agent can look up references, types and diagnostics as you work. It renames symbols and takes the change back if that breaks something, runs only the tests that an edit affects, and does not let Claude Code finish while its edits leave errors behind. A single Rust binary provides the CLI, daemon and MCP server for TypeScript, JavaScript, Python, Rust, Go, Java, C and C++.
+Which files call this function? Where is its return type defined? Callwake keeps language servers running between queries so your editor or coding agent can look up references, types and diagnostics as you work. It renames symbols, moves files and deletes unused code, and takes that back if it breaks something. It reviews your changes before a commit, runs only the tests that they affect, and does not let Claude Code finish while its edits leave errors behind. A single Rust binary provides the CLI, daemon and MCP server for TypeScript, JavaScript, Python, Rust, Go, Java, C and C++.
 
 The dashboard shows daemon status while it discovers installed language servers in the background. The CLI command is `callwake`.
 
@@ -66,10 +66,13 @@ Callwake works with any MCP client that supports stdio, with protocol versions f
 | Tool | Returns |
 | --- | --- |
 | `check` | Diagnostics for a file or directory, errors first, up to 20, and whether the result is complete |
-| `impact` | References to a symbol, counted per file with production code first, then up to 30 call sites (more with `limit` and `offset`) |
-| `rename` | Renames a symbol in the whole project, checks everything that depends on it, and undoes it if that leads to new errors |
+| `impact` | References to a symbol, counted per file with production code first, then up to 30 call sites (more with `limit` and `offset`). With `depth`, a tree of who calls it |
+| `rename` | Renames a symbol in the whole project, or without one, moves a file and updates what imports it. Checks everything that depends on it, and undoes it if that leads to new errors |
+| `delete` | Deletes a function or type that nothing uses, or lists its users |
 | `tests` | The tests that depend on changed files and the command that runs only them, or its failures with `run` |
-| `context` | Type signature, documentation and definition of a symbol |
+| `review` | What the uncommitted changes do: changed functions and their users, new errors, and the tests to run |
+| `unused` | Functions, types and constants that nothing uses |
+| `context` | Type signature, documentation and definition of a symbol. Without a file, finds it by its name and shows its code |
 | `outline` | Symbols in a file with their line ranges |
 
 ### No finish with errors
@@ -84,16 +87,24 @@ src/cart.ts
 
 After five attempts it may finish, and you are told what is left. [How it works](docs/CONFIGURATION.md#claude-code).
 
+The list of these tools takes about 529 tokens, less than in 1.0.0, which could do half as much.
+
 ## CLI
 
-Each tool is also a command:
+Each tool is also a command, and `move`, `find` and `callers` are commands of their own:
 
 ```bash
 callwake check src/router.ts
 callwake check src/router.ts --dependents
 callwake impact src/router.ts match --summary-only
 callwake rename src/router.ts match lookup
+callwake move src/router.ts src/http/router.ts
+callwake delete src/router.ts oldMatch
 callwake tests src/router.ts --run
+callwake review
+callwake find Router.match
+callwake callers src/router.ts match
+callwake unused src
 callwake context src/router.ts match
 callwake outline src/router.ts
 ```
@@ -150,7 +161,8 @@ Callwake uses the servers on your `PATH` and those that `callwake setup` has ins
 - **The first call is cold.** It loads the project: 3.52 s on FastAPI and 13.38 s on ripgrep with 0.7.0 on Windows 11 ([one run each](docs/BENCHMARKS.md#command-line-unchanged-files)). `rust-analyzer` took about 1.5 GB of memory for ripgrep, measured with 0.1.0. Up to six language servers stay warm (`CALLWAKE_MAX_SERVERS`), and idle ones exit after 15 minutes (`CALLWAKE_IDLE_TIMEOUT_SECS`).
 - **A file is not the project.** `check` on a file says nothing about the files that use it. Use `--dependents`, check a directory, or run the project's own checker and tests before you finish.
 - **Dependents are found by their imports.** Code that is reached in another way, such as through reflection or a name in a configuration file, is not among them.
-- **It only changes code when told to.** `rename` is the only command that does, and it changes nothing but the name. All others are read-only.
+- **Dead code is a suggestion.** `unused` leaves out names that also occur in strings, configuration or as an entry point, and says how many. What other projects use, it cannot know, so it marks what is public.
+- **It only changes code when told to.** `rename`, `move` and `delete` are the only commands that do, and never by themselves. All others are read-only.
 
 ## Documentation
 

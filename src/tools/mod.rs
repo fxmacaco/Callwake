@@ -1,24 +1,38 @@
 pub mod affected;
+mod build_tests;
+pub mod callers;
+pub mod changes;
 pub mod check;
 pub mod claude_hook;
 pub mod context;
+pub mod delete;
 pub mod dependents;
+pub mod edits;
+pub mod find;
 pub mod guard;
 pub mod hook;
 pub mod impact;
+pub mod move_file;
 pub mod outline;
 pub mod path_filter;
+mod python_moves;
 pub mod rename;
+pub mod review;
 pub mod sources;
 pub mod tsconfig;
+pub mod unused;
+mod warm;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::{timeout_at, Instant};
 
 use crate::daemon::client::{execute_in_process_fallback, PersistentConnection};
 use crate::daemon::files::{read_source_text, read_text_within};
@@ -50,6 +64,42 @@ fn is_indexing(response: &Value) -> bool {
         .get("indexing")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+/// Requests that a single call sends at the same time.
+const PARALLEL_REQUESTS: usize = 4;
+
+/// Returns what `ask` returns for each index below `count`, as far as there is an answer before the
+/// `deadline`.
+async fn ask_for_all<T, F: Future<Output = T>>(
+    count: usize,
+    deadline: Instant,
+    ask: impl Fn(usize) -> F,
+) -> Vec<Option<T>> {
+    let next = AtomicUsize::new(0);
+    let answers: Mutex<Vec<Option<T>>> = Mutex::new((0..count).map(|_| None).collect());
+    let work = |limit: usize| {
+        let (next, answers, ask) = (&next, &answers, &ask);
+        async move {
+            for _ in 0..limit {
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                if index >= count {
+                    return;
+                }
+                let Ok(answer) = timeout_at(deadline, Box::pin(ask(index))).await else {
+                    return;
+                };
+                answers.lock().unwrap_or_else(PoisonError::into_inner)[index] = Some(answer);
+            }
+        }
+    };
+    // The first request starts the daemon and the server, which the others would only wait for.
+    work(1).await;
+    let workers: [_; PARALLEL_REQUESTS] = std::array::from_fn(|_| work(usize::MAX));
+    let [a, b, c, d] = workers;
+    tokio::join!(a, b, c, d);
+    let mut answers = answers.lock().unwrap_or_else(PoisonError::into_inner);
+    std::mem::take(&mut *answers)
 }
 
 /// Execution backend for tool handlers.

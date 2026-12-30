@@ -43,6 +43,91 @@ pub fn find_dependents(workspace_root: &Path, changed: &[PathBuf]) -> Dependents
     found
 }
 
+/// Returns the files that import `file` themselves, as far as that can be told.
+pub(crate) fn importers_of(workspace_root: &Path, file: &Path) -> Vec<PathBuf> {
+    let project = project_dir(file, workspace_root);
+    let graph = Graph::read(&project, workspace_root, &[file.to_path_buf()]);
+    let users = graph.ids.get(file).map(|id| &graph.used_by[*id]);
+    // The nodes behind the files are no files.
+    let users: BTreeSet<&PathBuf> = users
+        .into_iter()
+        .flatten()
+        .filter_map(|user| graph.files.get(*user))
+        .collect();
+    users.into_iter().cloned().collect()
+}
+
+/// Returns the relative imports that lead nowhere since the script `from` was moved to `to`: those
+/// of `importers` that still have the old path, and those in the script itself. No server reports
+/// them for plain JavaScript.
+pub(crate) fn broken_script_imports(
+    root: &Path,
+    from: &Path,
+    to: &Path,
+    importers: &[PathBuf],
+) -> Vec<(PathBuf, String)> {
+    let is_script = |path: &Path| {
+        let language = Language::from_path(path);
+        matches!(language, Ok(Language::TypeScript | Language::JavaScript))
+    };
+    if !is_script(from) {
+        return Vec::new();
+    }
+    let relative = |path: &Path| {
+        let path = path.strip_prefix(root).unwrap_or(path);
+        path.to_string_lossy().replace('\\', "/")
+    };
+    let without_index = |name: &str| name.strip_suffix("/index").unwrap_or(name).to_string();
+    let target = |dir: &Path, import: &str| {
+        let import = import.split(['?', '#']).next().unwrap_or_default();
+        let path = normalize(&format!("{}/{import}", relative(dir)));
+        without_index(&module_name(&path))
+    };
+    let old = without_index(&module_name(&relative(from)));
+    let new = without_index(&module_name(&relative(to)));
+    let mut broken = Vec::new();
+    for file in importers.iter().chain([&to.to_path_buf()]) {
+        let is_moved = file == to;
+        let (Ok(text), Some(dir)) = (read_text_within(root, file), file.parent()) else {
+            continue;
+        };
+        for import in script_imports(&text) {
+            if !import.starts_with('.') {
+                continue;
+            }
+            let leads_to = target(dir, &import);
+            let is_broken = if is_moved {
+                // It was found from the old place, and is not from the new one.
+                let before = target(from.parent().unwrap_or(root), &import);
+                before != old && exists_as_module(root, &before) && {
+                    leads_to != before && !exists_as_module(root, &leads_to)
+                }
+            } else {
+                leads_to == old && old != new
+            };
+            if is_broken {
+                broken.push((file.clone(), import));
+            }
+        }
+    }
+    broken
+}
+
+/// Tells whether there is a script or another file for a module in `root`.
+fn exists_as_module(root: &Path, name: &str) -> bool {
+    let path = root.join(name);
+    let has_script = |stem: &Path| {
+        let extensions = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "d.ts"];
+        extensions.iter().any(|extension| {
+            let mut path = stem.as_os_str().to_os_string();
+            path.push(".");
+            path.push(extension);
+            Path::new(&path).is_file()
+        })
+    };
+    path.is_file() || has_script(&path) || has_script(&path.join("index"))
+}
+
 /// Returns the directory to search for dependents of `file`: the checkout that it belongs to, or
 /// else the outermost directory with a manifest. A workspace may consist of unrelated projects.
 pub fn project_dir(file: &Path, workspace_root: &Path) -> PathBuf {
@@ -233,7 +318,7 @@ fn go_imports(text: &str) -> Vec<String> {
     found
 }
 
-fn c_includes(text: &str) -> Vec<String> {
+pub(crate) fn c_includes(text: &str) -> Vec<String> {
     let include = |line: &str| {
         let directive = line.trim_start().strip_prefix('#')?.trim_start();
         let rest = directive.strip_prefix("include")?.trim_start();

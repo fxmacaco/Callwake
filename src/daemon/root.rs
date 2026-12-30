@@ -55,6 +55,11 @@ impl Language {
         }
     }
 
+    /// Returns true if `dir` contains what describes a build of this language.
+    pub(crate) fn has_manifest(self, dir: &Path) -> bool {
+        find_nearest_manifest(dir, self).is_some_and(|found| found == dir)
+    }
+
     /// Returns the LSP `languageId` sent in `textDocument/didOpen`.
     pub fn lsp_language_id(self, path: &Path) -> &'static str {
         let ext = path

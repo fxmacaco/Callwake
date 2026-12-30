@@ -200,7 +200,10 @@ fn e2e_mcp_stdio_round_trip_with_custom_client() {
         .collect();
     assert_eq!(
         tool_names,
-        ["check", "impact", "rename", "tests", "context", "outline"]
+        [
+            "check", "impact", "context", "outline", "rename", "delete", "tests", "review",
+            "unused"
+        ]
     );
 
     // 4. Clean EOF shutdown with zero stderr output.

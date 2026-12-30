@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use serde_json::Value;
@@ -26,10 +26,15 @@ use crate::daemon::root::{
 use crate::daemon::trust::WorkspaceTrust;
 use crate::error::{CallwakeError, Result};
 use crate::ipc::processes::ProcessTree;
+use crate::lsp::uri::display_path;
+use crate::tools::build_tests::{
+    gradle_failures, is_java_test, java_test, CmakeBuild, CmakeBuilds,
+};
 use crate::tools::check::describe_files;
-use crate::tools::dependents::{find_dependents, project_dir};
+use crate::tools::dependents::{c_includes, find_dependents, project_dir};
 use crate::tools::format_path_display;
 use crate::tools::path_filter::is_test_file;
+use crate::tools::sources::collect_source_files;
 
 /// Time for all tests of a call. Unlike checks, they may take long, which clients that ask for the
 /// progress of a call know about.
@@ -133,6 +138,10 @@ struct Plan {
     program: &'static str,
     is_package: bool,
     args: Vec<String>,
+    /// Runs instead of the program, and is a part of the project.
+    wrapper: Option<PathBuf>,
+    /// Targets of CMake that have to be built before.
+    build: Vec<String>,
 }
 
 impl Plan {
@@ -142,32 +151,74 @@ impl Plan {
             program,
             is_package: false,
             args: args.iter().map(ToString::to_string).collect(),
+            wrapper: None,
+            build: Vec::new(),
         }
+    }
+
+    /// Returns the arguments with which `cmake` builds what the tests need.
+    fn build_args(&self) -> Vec<String> {
+        let mut args = vec!["--build".to_string(), ".".to_string()];
+        if let Some(at) = self.args.iter().position(|arg| arg == "-C") {
+            args.push("--config".to_string());
+            args.extend(self.args.get(at + 1).cloned());
+        }
+        args.push("--target".to_string());
+        args.extend(self.build.iter().cloned());
+        args
     }
 
     /// Returns the command for a shell.
     fn command_line(&self, targets: &[String]) -> String {
         let launcher = if self.is_package { "npx " } else { "" };
-        let args = self.args.iter().chain(targets).map(|arg| {
-            let is_plain = |c: char| c.is_alphanumeric() || "-_./:=@".contains(c);
+        let quoted = |arg: &String| {
+            let is_plain = |c: char| c.is_alphanumeric() || "-_./:=@,".contains(c);
             if arg.chars().all(is_plain) {
                 arg.clone()
             } else {
                 format!("\"{arg}\"")
             }
-        });
-        let args: Vec<String> = args.collect();
-        format!("{launcher}{} {}", self.program, args.join(" "))
-            .trim_end()
-            .to_string()
+        };
+        let program = match &self.wrapper {
+            Some(wrapper) => {
+                let up = self
+                    .dir
+                    .ancestors()
+                    .position(|dir| Some(dir) == wrapper.parent());
+                let name = wrapper.file_stem().unwrap_or_default().to_string_lossy();
+                match up.unwrap_or_default() {
+                    0 => format!("./{name}"),
+                    up => format!("{}{name}", "../".repeat(up)),
+                }
+            }
+            None => self.program.to_string(),
+        };
+        let args: Vec<String> = self.args.iter().chain(targets).map(quoted).collect();
+        let command = format!("{launcher}{program} {}", args.join(" "));
+        let command = command.trim_end();
+        if self.build.is_empty() {
+            return command.to_string();
+        }
+        let build: Vec<String> = self.build_args().iter().map(quoted).collect();
+        format!("cmake {} && {command}", build.join(" "))
     }
 }
 
 /// Finds the tests that depend on `files`, some of which may be gone, and runs them if `run` is set.
 pub async fn execute_tests(files: &[PathBuf], run: bool) -> Result<AffectedTests> {
+    let root = resolve_workspace_root(&std::env::current_dir()?)?;
+    execute_tests_in(root, files, run).await
+}
+
+/// Finds and runs tests like [`execute_tests`], but only looks for them in the directory `root`.
+pub(crate) async fn execute_tests_in(
+    root: PathBuf,
+    files: &[PathBuf],
+    run: bool,
+) -> Result<AffectedTests> {
     let cwd = std::env::current_dir()?;
     let files = files.to_vec();
-    let find = move || find_tests(&cwd, &files);
+    let find = move || find_tests(&root, &cwd, &files);
     let mut found = spawn_blocking(find).await.map_err(std::io::Error::from)??;
     if run {
         let global = load_user_config()?;
@@ -180,8 +231,7 @@ pub async fn execute_tests(files: &[PathBuf], run: bool) -> Result<AffectedTests
     Ok(found)
 }
 
-fn find_tests(cwd: &Path, files: &[PathBuf]) -> Result<AffectedTests> {
-    let root = resolve_workspace_root(cwd)?;
+fn find_tests(root: &Path, cwd: &Path, files: &[PathBuf]) -> Result<AffectedTests> {
     if files.is_empty() {
         return Err(CallwakeError::Protocol(
             "name the files that were changed".to_string(),
@@ -190,9 +240,11 @@ fn find_tests(cwd: &Path, files: &[PathBuf]) -> Result<AffectedTests> {
     let mut changed = Vec::new();
     for file in files {
         Language::from_path(file)?;
-        changed.push(confine_maybe_gone(file, cwd, &root)?);
+        changed.push(confine_maybe_gone(file, cwd, root)?);
     }
-    let found = find_dependents(&root, &changed);
+    let mut causes = changed.clone();
+    causes.extend(headers_of(&changed, root));
+    let found = find_dependents(root, &causes);
     let display = |path: &Path| format_path_display(path, Some(cwd));
 
     let mut tests = AffectedTests {
@@ -201,12 +253,27 @@ fn find_tests(cwd: &Path, files: &[PathBuf]) -> Result<AffectedTests> {
     };
     let mut plans: BTreeMap<Plan, Vec<String>> = BTreeMap::new();
     let mut without_runner = Vec::new();
+    let mut builds = CmakeBuilds::default();
     let affected = changed.iter().filter(|file| file.is_file());
     for file in affected.chain(&found.files) {
         let Ok(language) = Language::from_path(file) else {
             continue;
         };
-        match plan_for(file, language, &root) {
+        if matches!(language, Language::C | Language::Cpp) {
+            let Some(build) = builds.of(file, root) else {
+                continue;
+            };
+            let targets = build.test_targets(file);
+            if !targets.is_empty() {
+                tests.test_files.push(display(file));
+                let names = plans.entry(ctest_plan(build)).or_default();
+                names.extend(targets.into_iter().map(str::to_string));
+                names.sort();
+                names.dedup();
+            }
+            continue;
+        }
+        match plan_for(file, language, root) {
             Planned::NoTest => {}
             Planned::NoRunner => {
                 tests.test_files.push(display(file));
@@ -223,7 +290,15 @@ fn find_tests(cwd: &Path, files: &[PathBuf]) -> Result<AffectedTests> {
     }
     tests.runs = plans
         .into_iter()
-        .map(|(plan, targets)| TestRun::new(plan, targets, cwd))
+        .map(|(mut plan, mut targets)| {
+            if plan.program == "ctest" {
+                let build = builds.in_dir(&plan.dir);
+                let pattern = build.map(|build| build.pattern(&targets));
+                plan.build = std::mem::take(&mut targets);
+                targets.extend(["-R".to_string(), pattern.unwrap_or_default()]);
+            }
+            TestRun::new(plan, targets, cwd)
+        })
         .collect();
     if !without_runner.is_empty() {
         tests.notes.push(format!(
@@ -237,6 +312,48 @@ fn find_tests(cwd: &Path, files: &[PathBuf]) -> Result<AffectedTests> {
             .push("the project has too many files to look at all of them".to_string());
     }
     Ok(tests)
+}
+
+/// Returns the headers that tell others about what the `changed` files of C and C++ contain. Tests
+/// include these, and not the files themselves.
+fn headers_of(changed: &[PathBuf], root: &Path) -> Vec<PathBuf> {
+    let is_header = |path: &Path| {
+        let extension = path.extension().unwrap_or_default().to_string_lossy();
+        extension.starts_with('h') || matches!(&*extension, "inl" | "ipp")
+    };
+    let mut wanted: Vec<String> = Vec::new();
+    for file in changed {
+        let language = Language::from_path(file);
+        if !matches!(language, Ok(Language::C | Language::Cpp)) || is_header(file) {
+            continue;
+        }
+        let text = read_text_within(root, file).unwrap_or_default();
+        let included = c_includes(&text).into_iter().filter_map(|name| {
+            let name = Path::new(&name).file_name()?.to_str()?;
+            Some(name.to_string())
+        });
+        let included: Vec<String> = included.collect();
+        let is_own = |name: &&String| Path::new(name).file_stem() == file.file_stem();
+        let own: Vec<String> = included.iter().filter(is_own).cloned().collect();
+        wanted.extend(if own.is_empty() { included } else { own });
+    }
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut files = collect_source_files(root, root).files;
+    files.retain(|file| {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        is_header(file) && wanted.iter().any(|wanted| **wanted == *name)
+    });
+    files
+}
+
+fn ctest_plan(build: &CmakeBuild) -> Plan {
+    let mut plan = Plan::new(&build.dir, "ctest", &["--output-on-failure"]);
+    if build.has_variants {
+        plan.args.extend(["-C".to_string(), "Debug".to_string()]);
+    }
+    plan
 }
 
 /// Confines `file` to the workspace, even if it does not exist any more.
@@ -333,13 +450,20 @@ fn plan_for(file: &Path, language: Language, root: &Path) -> Planned {
             }
         }
         Language::Java => {
-            let stem = name.trim_end_matches(".java");
-            if stem.ends_with("Test") || stem.ends_with("Tests") {
-                Planned::NoRunner
-            } else {
-                Planned::NoTest
+            if !is_java_test(name.trim_end_matches(".java")) {
+                return Planned::NoTest;
             }
+            let Some(test) = java_test(file, root) else {
+                return Planned::NoRunner;
+            };
+            let plan = Plan {
+                wrapper: test.wrapper,
+                args: test.args,
+                ..Plan::new(&test.dir, test.program, &[])
+            };
+            Planned::Run(plan, test.class)
         }
+        // Those of C and C++ are planned by their build.
         Language::Python | Language::Go | Language::C | Language::Cpp => Planned::NoTest,
     }
 }
@@ -395,6 +519,13 @@ impl TestRun {
         } else if plan.program == "cargo" {
             let packages = targets.iter().flat_map(|target| target.split(' '));
             packages.map(str::to_string).collect()
+        } else if plan.program == "gradle" {
+            let classes = targets.into_iter();
+            classes
+                .flat_map(|class| ["--tests".to_string(), class])
+                .collect()
+        } else if plan.program == "mvn" {
+            vec![format!("-Dtest={}", targets.join(","))]
         } else {
             targets
         };
@@ -454,16 +585,61 @@ async fn run_plan(
         "pytest" => Language::Python,
         "cargo" => Language::Rust,
         "go" => Language::Go,
+        "gradle" | "mvn" => Language::Java,
+        "ctest" => Language::Cpp,
         _ => Language::TypeScript,
     };
     let search = SearchPath::from_env(None);
-    let tool = tool_command(plan.program, language, &plan.dir, global, &search);
-    let tool = tool.ok_or_else(|| format!("{} is not installed", plan.program))?;
+    let locate = |name: &str| {
+        let tool = tool_command(name, language, &plan.dir, global, &search);
+        let tool = tool.ok_or_else(|| format!("{name} is not installed"))?;
+        Ok::<_, String>(PathBuf::from(tool.get_program()))
+    };
+    let started = Instant::now();
+    if !plan.build.is_empty() {
+        let (success, output) =
+            run_program(&locate("cmake")?, &plan.build_args(), &plan.dir, limit).await?;
+        if !success {
+            return Ok((false, output));
+        }
+    }
+    let program = match &plan.wrapper {
+        // The path with which Windows would start a script must not be a verbatim one.
+        Some(wrapper) => PathBuf::from(display_path(wrapper)),
+        None => locate(plan.program)?,
+    };
+    let time = SystemTime::now();
+    let left = limit.saturating_sub(started.elapsed());
+    let (success, mut output) = run_program(&program, &plan.args, &plan.dir, left).await?;
+    if !success && plan.program == "gradle" {
+        let failures = gradle_failures(&plan.dir, time);
+        if !failures.is_empty() {
+            output = format!("{}\n{output}", failures.join("\n"));
+        }
+    }
+    if plan.program == "mvn" {
+        output = without_maven_summary(&output).to_string();
+    }
+    Ok((success, output))
+}
+
+/// Runs a program in `dir`, and returns whether it succeeded, with what it printed.
+async fn run_program(
+    program: &Path,
+    args: &[String],
+    dir: &Path,
+    limit: Duration,
+) -> std::result::Result<(bool, String), String> {
+    let name = program.file_stem().unwrap_or_default().to_string_lossy();
     // Unlike a server, they get all variables, like in the terminal of the user.
-    let mut command = Command::new(tool.get_program());
+    let mut command = Command::new(program);
+    // The process that Gradle keeps for the next build would be ended with all others.
+    let mut gradle = std::env::var("GRADLE_OPTS").unwrap_or_default();
+    gradle.push_str(" -Dorg.gradle.daemon=false -Dorg.gradle.console=plain");
     command
-        .args(&plan.args)
-        .current_dir(&plan.dir)
+        .args(args)
+        .current_dir(display_path(dir))
+        .env("GRADLE_OPTS", gradle.trim())
         .env("CI", "1")
         .env("NO_COLOR", "1")
         .env("CARGO_TERM_COLOR", "never")
@@ -472,7 +648,7 @@ async fn run_plan(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     let logger = FileLogger::new(default_log_dir());
-    let failed = |err: std::io::Error| format!("{} cannot be started: {err}", plan.program);
+    let failed = |err: std::io::Error| format!("{name} cannot be started: {err}");
     let (mut child, tree) = ProcessTree::spawn(&mut command, &logger).map_err(failed)?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let work = async { tokio::join!(read_end(stdout), read_end(stderr), child.wait()) };
@@ -506,6 +682,16 @@ async fn read_end(stream: Option<impl AsyncRead + Unpin>) -> String {
     String::from_utf8_lossy(&kept).into_owned()
 }
 
+/// Leaves out the end, in which Maven repeats all errors and explains how to get help, unless it is
+/// the only one that tells what went wrong.
+fn without_maven_summary(output: &str) -> &str {
+    let end = output.find("[ERROR] Failed to execute goal");
+    let before = end.map(|end| &output[..end]);
+    before
+        .filter(|before| before.contains("[ERROR]"))
+        .unwrap_or(output)
+}
+
 /// Returns the part of `output` that tells what went wrong, or how much was fine.
 fn condense(output: &str, success: bool) -> String {
     let output = without_escapes(output);
@@ -519,7 +705,10 @@ fn condense(output: &str, success: bool) -> String {
         }
     });
     let lines: Vec<String> = lines
-        .filter(|line| !line.trim().is_empty() && !is_about_success(line.trim()))
+        .filter(|line| {
+            let line = line.trim();
+            !line.is_empty() && !is_about_success(line) && !is_library_frame(line)
+        })
         .collect();
     if success {
         return lines[lines.len().saturating_sub(3)..].join("\n");
@@ -558,6 +747,25 @@ fn is_about_success(line: &str) -> bool {
         "=== RUN",
         "=== PAUSE",
         "=== CONT",
+        "> Task ",
+        "* Try:",
+        "> Run with --",
+        "> Get more help",
+        "BUILD FAILED",
+        "To honour the JVM settings",
+        "Daemon will be stopped",
+        "WARNING: A restricted method in java",
+        "WARNING: java.lang.System::load",
+        "WARNING: Use --enable-native-access",
+        "WARNING: Restricted methods will",
+        "[ERROR] -> [Help",
+        "[ERROR] [Help",
+        "[ERROR] To see the full stack trace",
+        "[ERROR] Re-run Maven",
+        "[ERROR] For more information about the errors",
+        "ninja: ",
+        "Internal ctest changing",
+        "Test project ",
         "Compiling ",
         "Finished ",
         "Running ",
@@ -565,6 +773,26 @@ fn is_about_success(line: &str) -> bool {
     ];
     STARTS.iter().any(|start| line.starts_with(start))
         || (line.starts_with("test ") && line.ends_with("... ok"))
+        || line == "[ERROR]"
+}
+
+/// Tells whether `line` belongs to a stack trace, but names code that is not part of the project.
+fn is_library_frame(line: &str) -> bool {
+    const PACKAGES: &[&str] = &[
+        "java.",
+        "jdk.",
+        "org.junit.",
+        "org.testng.",
+        "org.assertj.",
+        "org.hamcrest.",
+        "org.gradle.",
+        "org.apache.maven.",
+    ];
+    line.strip_prefix("at ").is_some_and(|place| {
+        PACKAGES.iter().any(|package| place.starts_with(package))
+            || place.contains("node:internal/")
+            || place.replace('\\', "/").contains("/node_modules/")
+    })
 }
 
 /// Removes the sequences that color text in a terminal.
@@ -681,7 +909,7 @@ mod tests {
             fs::write(path, text).unwrap();
         }
         let cwd = fs::canonicalize(tmp.path()).unwrap();
-        let found = find_tests(&cwd, &[PathBuf::from(changed)]).unwrap();
+        let found = find_tests(&cwd, &cwd, &[PathBuf::from(changed)]).unwrap();
         let commands = found.runs.iter().map(|run| {
             let dir = run.plan.dir.strip_prefix(&cwd).unwrap().to_string_lossy();
             format!("{dir}> {}", run.command)
@@ -779,6 +1007,99 @@ mod tests {
     }
 
     #[test]
+    fn java_tests_run_with_the_build_of_their_project() {
+        let price = "package shop;\npublic class Price {}";
+        let test = "package shop;\nclass PriceTest { Price price; }";
+        let files = [
+            ("settings.gradle", "include 'app'"),
+            ("gradlew", ""),
+            ("gradlew.bat", ""),
+            ("app/build.gradle", ""),
+            ("app/src/main/java/shop/Price.java", price),
+            ("app/src/test/java/shop/PriceTest.java", test),
+        ];
+        let (found, _) = commands(&files, "app/src/main/java/shop/Price.java");
+        assert_eq!(found, ["app> ../gradlew test --tests shop.PriceTest"]);
+
+        let files = [
+            (
+                "pom.xml",
+                "<project><modules><module>app</module></modules></project>",
+            ),
+            ("app/pom.xml", "<project/>"),
+            ("app/src/main/java/shop/Price.java", price),
+            ("app/src/test/java/shop/PriceTest.java", test),
+            (
+                "app/src/test/java/shop/TestPrice.java",
+                "package shop;\nclass TestPrice { Price a; }",
+            ),
+        ];
+        let (found, _) = commands(&files, "app/src/main/java/shop/Price.java");
+        assert_eq!(
+            found,
+            [
+                "> mvn -q -B -pl app -am -Dsurefire.failIfNoSpecifiedTests=false \
+                 -DfailIfNoTests=false test -Dtest=shop.PriceTest,shop.TestPrice"
+            ]
+        );
+        let (found, _) = commands(&files[1..], "app/src/test/java/shop/PriceTest.java");
+        assert_eq!(found, ["app> mvn -q -B test -Dtest=shop.PriceTest"]);
+
+        let (found, tests) = commands(&files[2..], "app/src/main/java/shop/Price.java");
+        assert!(found.is_empty());
+        assert_eq!(tests.notes.len(), 1);
+    }
+
+    #[test]
+    fn tests_in_c_are_built_first() {
+        let commands_file = r#"[
+{ "directory": "build", "file": "../src/price.c", "output": "CMakeFiles/price.dir/price.c.o" },
+{ "directory": "build", "file": "../test/price.c",
+  "command": "cc -o test/CMakeFiles/price_test.dir/price.c.o -c ../test/price.c" },
+{ "directory": "build", "file": "../test/other.c",
+  "arguments": ["cc", "-o", "test\\CMakeFiles\\other.dir\\other.c.o"] }
+]"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let build = display_path(&root.join("build")).replace('\\', "/");
+        // CMake writes absolute paths.
+        let commands_file = commands_file
+            .replace("\"build\"", &format!("\"{build}\""))
+            .replace("\"../", &format!("\"{}/", build.trim_end_matches("/build")));
+        for (name, text) in [
+            ("src/price.h", "int total(void);"),
+            ("src/price.c", "#include \"price.h\""),
+            ("test/price.c", "#include \"../src/price.h\""),
+            ("test/other.c", ""),
+            ("build/compile_commands.json", &commands_file),
+            (
+                "build/CMakeCache.txt",
+                "A:STRING=\nCMAKE_CONFIGURATION_TYPES:STRING=Debug\n",
+            ),
+            (
+                "build/test/CTestTestfile.cmake",
+                "add_test(total \"/x/price_test\" \"1\")\nadd_test([=[a b]=] /x/price_test.exe)\n\
+                 add_test(other /x/other)",
+            ),
+        ] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let find = |changed: &str| {
+            let found = find_tests(&root, &root, &[PathBuf::from(changed)]).unwrap();
+            let runs = found.runs.into_iter();
+            runs.map(|run| format!("{}> {}", run.dir, run.command))
+                .collect::<Vec<_>>()
+        };
+        let expected = "build> cmake --build . --config Debug --target price_test && \
+                        ctest --output-on-failure -C Debug -R \"^(a b|total)$\"";
+        assert_eq!(find("src/price.c"), [expected]);
+        assert_eq!(find("src/price.h"), [expected]);
+        assert_eq!(find("test/other.c").len(), 1);
+    }
+
+    #[test]
     fn code_without_tests_is_told_apart() {
         let files = [("tsconfig.json", "{}"), ("a.ts", "export {};")];
         let (_, tests) = commands(&files, "a.ts");
@@ -803,6 +1124,38 @@ mod tests {
         let wide = "x".repeat(100_000);
         assert!(condense(&wide, false).len() < 1_000);
         assert_eq!(condense("", false), "");
+    }
+
+    #[test]
+    fn failures_of_maven_are_not_repeated() {
+        let failure = "[ERROR] shop.PriceTest.adds <<< FAILURE!
+org.opentest4j.AssertionFailedError: expected: <3> but was: <-1>
+\tat org.junit.jupiter.api.Assertions.assertEquals(Assertions.java:531)
+\tat shop.PriceTest.adds(PriceTest.java:9)
+\tat java.base/java.util.ArrayList.forEach(ArrayList.java:1604)
+[ERROR]   PriceTest.adds:9 expected: <3> but was: <-1>
+";
+        let end = "[ERROR] Failed to execute goal a:b:1 on project shop: No such goal
+[ERROR]
+[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.
+[ERROR] [Help 1] http://cwiki.apache.org/confluence/display/MAVEN/MojoFailureException
+";
+        let both = format!("{failure}{end}");
+        assert_eq!(
+            condense(without_maven_summary(&both), false),
+            "[ERROR] shop.PriceTest.adds <<< FAILURE!
+org.opentest4j.AssertionFailedError: expected: <3> but was: <-1>
+\tat shop.PriceTest.adds(PriceTest.java:9)
+[ERROR]   PriceTest.adds:9 expected: <3> but was: <-1>"
+        );
+        assert_eq!(
+            condense(without_maven_summary(end), false),
+            "[ERROR] Failed to execute goal a:b:1 on project shop: No such goal"
+        );
+        assert!(is_library_frame(
+            "at run (C:\\a\\node_modules\\vitest\\x.js:1:2)"
+        ));
+        assert!(!is_library_frame("at run (C:\\a\\src\\x.js:1:2)"));
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,14 +14,21 @@ use crate::error::{CallwakeError, Result};
 use crate::lsp::verdict::CheckStatus;
 use crate::stats::{detect_client, record_for_client};
 use crate::tools::affected::{execute_tests, format_tests_text};
+use crate::tools::callers::{execute_callers, format_callers_text};
 use crate::tools::check::{
     execute_check_on, failed_check, format_check_text, resolve_check_target,
 };
 use crate::tools::context::{execute_context, format_context_text};
+use crate::tools::delete::{execute_delete, format_delete_text};
+use crate::tools::edits::ChangeOutcome;
+use crate::tools::find::{execute_find, format_find_text, DEFAULT_LINES};
 use crate::tools::impact::{execute_impact, format_impact_text, ImpactOptions};
+use crate::tools::move_file::{execute_move, format_move_text};
 use crate::tools::outline::{execute_outline, format_outline_text};
 use crate::tools::path_filter::split_patterns;
 use crate::tools::rename::{execute_rename, format_rename_text, RenameOutcome};
+use crate::tools::review::{execute_review, format_review_text, DEFAULT_BASE};
+use crate::tools::unused::{execute_unused, format_unused_text};
 use crate::tools::ToolBackend;
 
 /// MCP protocol version of clients that do not name one in `initialize`.
@@ -51,15 +58,14 @@ const TOOLS_TTL: Duration = Duration::from_secs(60 * 60);
 /// loaded on demand. Like the schema, every client pays for it.
 const INSTRUCTIONS: &str =
     "Answers from warm language servers for TypeScript, JavaScript, Python, \
-    Rust, Go, Java, C and C++. Use check after editing code, impact before changing a symbol, \
-    rename to rename one everywhere, tests to run only those that a change can break, context for a \
-    type or definition, and outline before reading a large file.";
+    Rust, Go, Java, C and C++. Use check after edits, review before a commit, and context, outline \
+    and impact instead of reading and searching files.";
 
-/// Hard character cap on the serialized 6-tool MCP `tools/list` schema payload.
-pub const MAX_MCP_SCHEMA_CHARS: usize = 2_600;
+/// Hard character cap on the serialized MCP `tools/list` schema payload.
+pub const MAX_MCP_SCHEMA_CHARS: usize = 2_120;
 
-/// Hard estimated token cap on the serialized 6-tool MCP `tools/list` schema payload.
-pub const MAX_MCP_SCHEMA_TOKENS: usize = 650;
+/// Hard estimated token cap on the serialized MCP `tools/list` schema payload.
+pub const MAX_MCP_SCHEMA_TOKENS: usize = 530;
 
 /// Tool calls that run at the same time.
 const MAX_CONCURRENT_CALLS: usize = 16;
@@ -72,7 +78,7 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(120);
 /// up on a call after a minute without any.
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Exact metrics of the serialized 6-tool MCP `tools/list` schema.
+/// Exact metrics of the serialized MCP `tools/list` schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpSchemaStats {
     pub tool_count: usize,
@@ -80,13 +86,14 @@ pub struct McpSchemaStats {
     pub estimated_tokens: usize,
 }
 
-/// Returns the canonical 6-tool MCP `tools/list` payload.
+/// Returns the canonical MCP `tools/list` payload.
 ///
-/// Every agent pays for this text on each request, so it is kept lean (`<2,600` chars /
-/// `<650` tokens) and spends its words on when a tool beats text search or a shell build.
+/// Every agent pays for this text on each request, so it only has what a model needs to pick a tool
+/// and call it. Related commands share a tool, and options that are rarely needed are left out here:
+/// [`ToolCall::parse`] accepts them, and reports name them where they help.
 pub fn mcp_tools_list_result() -> Value {
     let string = json!({ "type": "string" });
-    let integer = json!({ "type": "integer" });
+    let boolean = json!({ "type": "boolean" });
     // Lets clients run several calls at once. It is not true of `check`, because Cargo runs build
     // scripts and writes to the target directory.
     let reads_only = json!({ "readOnlyHint": true });
@@ -94,83 +101,92 @@ pub fn mcp_tools_list_result() -> Value {
         "tools": [
             {
                 "name": "check",
-                "description": "Diagnostics of a file or directory from its language server. The last line states the status: only complete covers the stated scope; for partial, stale or unavailable, retry or run the compiler.",
+                "description": "Errors in a file or directory. Unless the status is complete, retry or run the compiler.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": { "type": "string", "description": "File or dir (default: cwd)" },
-                        "dependents": { "type": "boolean", "description": "Also check all files that import it, directly or not. Use after changing what other files use" }
+                        "path": string,
+                        "dependents": { "type": "boolean", "description": "Also check files that import it" }
                     }
                 }
             },
             {
                 "name": "impact",
                 "annotations": reads_only,
-                "description": "Full cross-file blast radius of a symbol: reference counts per file, production code first, then call sites. Use before a rename, refactor or signature change; unlike grep it skips same-named symbols, comments and strings.",
+                "description": "All uses of a symbol, more exact than grep. Use before changing it. With depth, a tree of its callers.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "file": string,
+                        "file": { "type": "string", "description": "path or path:line" },
                         "symbol": string,
-                        "line_hint": integer,
-                        "summary_only": { "type": "boolean" },
-                        "path_filter": { "type": "string", "description": "Comma-separated globs or prefixes" },
-                        "exclude": string,
-                        "limit": integer,
-                        "offset": integer
+                        "depth": { "type": "integer" },
+                        "summary_only": boolean
                     },
                     "required": ["file", "symbol"]
-                }
-            },
-            {
-                "name": "rename",
-                "description": "Rename a symbol in the whole project. Checks all affected files afterwards and undoes everything if there are new errors. Use instead of editing each place.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "file": string,
-                        "symbol": string,
-                        "new_name": string,
-                        "line_hint": integer,
-                        "dry_run": { "type": "boolean" }
-                    },
-                    "required": ["file", "symbol", "new_name"]
-                }
-            },
-            {
-                "name": "tests",
-                "description": "Tests that depend on changed files, with the command to run only those. With run, runs them and returns just the failures.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "files": { "type": "array", "items": string },
-                        "run": { "type": "boolean", "description": "Only in trusted projects" }
-                    },
-                    "required": ["files"]
                 }
             },
             {
                 "name": "context",
                 "annotations": reads_only,
-                "description": "Resolved type signature and definition of a symbol. Use for overloaded, shadowed, inherited or imported names, where grep is ambiguous.",
+                "description": "Type, definition and code of a symbol. Without file, finds it by name, such as Cart.total.",
                 "inputSchema": {
                     "type": "object",
-                    "properties": {
-                        "file": string,
-                        "symbol": string,
-                        "line_hint": integer
-                    },
-                    "required": ["file", "symbol"]
+                    "properties": { "symbol": string, "file": string },
+                    "required": ["symbol"]
                 }
             },
             {
                 "name": "outline",
                 "annotations": reads_only,
-                "description": "Symbols of a file with line ranges. Use before reading a large file, then read only the lines you need.",
+                "description": "Symbols of a file with their lines. Use before reading a large one.",
                 "inputSchema": {
                     "type": "object",
                     "properties": { "file": string },
                     "required": ["file"]
+                }
+            },
+            {
+                "name": "rename",
+                "description": "Rename a symbol everywhere. Without symbol, move the file to the path new_name. Undone if it causes errors.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file": string, "symbol": string, "new_name": string },
+                    "required": ["file", "new_name"]
+                }
+            },
+            {
+                "name": "delete",
+                "description": "Delete a symbol, or list what still uses it.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "file": string, "symbol": string },
+                    "required": ["file", "symbol"]
+                }
+            },
+            {
+                "name": "tests",
+                "description": "Tests that depend on files. run returns their failures.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "files": { "type": "array", "items": string },
+                        "run": boolean
+                    },
+                    "required": ["files"]
+                }
+            },
+            {
+                "name": "review",
+                "description": "What uncommitted changes affect: uses, errors, tests. Use before a commit.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "unused",
+                "annotations": reads_only,
+                "description": "Code that nothing uses.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "path": string }
                 }
             }
         ]
@@ -627,6 +643,7 @@ enum ToolCall {
     Check {
         path: Option<PathBuf>,
         dependents: bool,
+        hints: bool,
     },
     Impact {
         file: PathBuf,
@@ -641,9 +658,36 @@ enum ToolCall {
         line_hint: Option<u32>,
         dry_run: bool,
     },
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+        dry_run: bool,
+    },
+    Delete {
+        file: PathBuf,
+        symbol: String,
+        line_hint: Option<u32>,
+        dry_run: bool,
+    },
     Tests {
         files: Vec<PathBuf>,
         run: bool,
+    },
+    Review {
+        base: String,
+        run: bool,
+    },
+    Find {
+        name: String,
+    },
+    Callers {
+        file: PathBuf,
+        symbol: String,
+        line_hint: Option<u32>,
+        depth: usize,
+    },
+    Unused {
+        path: PathBuf,
     },
     Context {
         file: PathBuf,
@@ -662,38 +706,106 @@ impl ToolCall {
             return Err("Missing tool name".to_string());
         };
         let args = Arguments::of(params)?;
-        let file = || args.required("file").map(PathBuf::from);
+        // A line in the path wins over none, and `line_hint` over both.
+        let place = || {
+            let (file, line) = split_place(args.required("file")?);
+            Ok::<_, String>((file, args.integer("line_hint")?.or(line)))
+        };
+        let symbol = || {
+            let symbol = args.string("symbol")?;
+            Ok::<_, String>(symbol.filter(|symbol| !symbol.is_empty()))
+        };
+        let dry_run = || Ok::<_, String>(args.boolean("dry_run")?.unwrap_or(false));
+        let path = || {
+            let path = args.string("path")?.filter(|path| !path.is_empty());
+            Ok::<_, String>(path.map(PathBuf::from))
+        };
         Ok(match name {
             "check" => Self::Check {
-                path: args
-                    .string("path")?
-                    .filter(|path| !path.is_empty())
-                    .map(PathBuf::from),
+                path: path()?,
                 dependents: args.boolean("dependents")?.unwrap_or(false),
+                hints: args.boolean("hints")?.unwrap_or(false),
             },
-            "impact" => Self::Impact {
-                file: file()?,
-                symbol: args.required("symbol")?,
-                line_hint: args.integer("line_hint")?,
-                options: impact_options(&args)?,
-            },
-            "rename" => Self::Rename {
-                file: file()?,
-                symbol: args.required("symbol")?,
-                new_name: args.required("new_name")?,
-                line_hint: args.integer("line_hint")?,
-                dry_run: args.boolean("dry_run")?.unwrap_or(false),
-            },
+            "impact" => {
+                let (file, line_hint) = place()?;
+                let symbol = args.required("symbol")?;
+                match args.integer("depth")?.filter(|depth| *depth > 0) {
+                    Some(depth) => Self::Callers {
+                        file,
+                        symbol,
+                        line_hint,
+                        depth,
+                    },
+                    None => Self::Impact {
+                        file,
+                        symbol,
+                        line_hint,
+                        options: impact_options(&args)?,
+                    },
+                }
+            }
+            "context" => {
+                let name = args.required("symbol")?;
+                if args.string("file")?.is_none_or(|file| file.is_empty()) {
+                    return Ok(Self::Find { name });
+                }
+                let (file, line_hint) = place()?;
+                Self::Context {
+                    file,
+                    symbol: name,
+                    line_hint,
+                }
+            }
+            "outline" => Self::Outline { file: place()?.0 },
+            "rename" => {
+                let (file, line_hint) = place()?;
+                let new_name = args.required("new_name")?;
+                let dry_run = dry_run()?;
+                match symbol()? {
+                    Some(symbol) => Self::Rename {
+                        file,
+                        symbol,
+                        new_name,
+                        line_hint,
+                        dry_run,
+                    },
+                    // Whoever forgets the symbol does not want to move the file.
+                    None if !new_name.contains(['/', '\\', '.']) => {
+                        return Err(format!(
+                            "Missing argument 'symbol', without which 'new_name' has to be a path \
+                             and not '{new_name}'"
+                        ));
+                    }
+                    None => Self::Move {
+                        from: file,
+                        to: new_name.into(),
+                        dry_run,
+                    },
+                }
+            }
+            "delete" => {
+                let (file, line_hint) = place()?;
+                Self::Delete {
+                    file,
+                    symbol: args.required("symbol")?,
+                    line_hint,
+                    dry_run: dry_run()?,
+                }
+            }
             "tests" => Self::Tests {
                 files: args.paths("files")?,
                 run: args.boolean("run")?.unwrap_or(false),
             },
-            "context" => Self::Context {
-                file: file()?,
-                symbol: args.required("symbol")?,
-                line_hint: args.integer("line_hint")?,
+            "review" => Self::Review {
+                base: args
+                    .string("base")?
+                    .filter(|base| !base.is_empty())
+                    .unwrap_or_else(|| DEFAULT_BASE.to_string()),
+                run: args.boolean("run")?.unwrap_or(false),
             },
-            "outline" => Self::Outline { file: file()? },
+            "unused" => Self::Unused {
+                path: path()?.unwrap_or_else(|| PathBuf::from(".")),
+            },
             unknown => return Err(format!("Unknown tool: {unknown}")),
         })
     }
@@ -703,7 +815,13 @@ impl ToolCall {
             Self::Check { .. } => "check",
             Self::Impact { .. } => "impact",
             Self::Rename { .. } => "rename",
+            Self::Move { .. } => "move",
+            Self::Delete { .. } => "delete",
             Self::Tests { .. } => "tests",
+            Self::Review { .. } => "review",
+            Self::Find { .. } => "find",
+            Self::Callers { .. } => "callers",
+            Self::Unused { .. } => "unused",
             Self::Context { .. } => "context",
             Self::Outline { .. } => "outline",
         }
@@ -713,9 +831,11 @@ impl ToolCall {
     /// nothing to report.
     async fn run(self, backend: &ToolBackend) -> Result<(String, Option<PathBuf>)> {
         let (text, file) = match self {
-            Self::Check { path, dependents } => {
-                return Self::run_check(path, dependents, backend).await
-            }
+            Self::Check {
+                path,
+                dependents,
+                hints,
+            } => return Self::run_check(path, dependents, hints, backend).await,
             Self::Impact {
                 file,
                 symbol,
@@ -738,6 +858,56 @@ impl ToolCall {
                 // Not what was asked for, even though nothing went wrong here.
                 let is_done = summary.outcome != RenameOutcome::Undone;
                 return Ok((text, is_done.then_some(file)));
+            }
+            Self::Move { from, to, dry_run } => {
+                let moved = Box::pin(execute_move(backend, &from, &to, dry_run)).await?;
+                let text = format_move_text(&moved);
+                return Ok((
+                    text,
+                    match moved.outcome {
+                        ChangeOutcome::Done => Some(to),
+                        ChangeOutcome::Planned => Some(from),
+                        ChangeOutcome::Undone => None,
+                    },
+                ));
+            }
+            Self::Delete {
+                file,
+                symbol,
+                line_hint,
+                dry_run,
+            } => {
+                let delete = execute_delete(backend, &file, &symbol, line_hint, dry_run);
+                let summary = Box::pin(delete).await?;
+                let is_done = summary.outcome != ChangeOutcome::Undone;
+                // Who uses it is the answer to a request that only asks.
+                let is_answer = is_done || dry_run;
+                return Ok((format_delete_text(&summary), is_answer.then_some(file)));
+            }
+            Self::Review { base, run } => {
+                let review = Box::pin(execute_review(backend, None, &base, run)).await?;
+                let first = review.files.first().map(|file| PathBuf::from(&file.path));
+                (format_review_text(&review), first.unwrap_or_default())
+            }
+            Self::Find { name } => {
+                let find = execute_find(backend, &name, None, DEFAULT_LINES);
+                let found = Box::pin(find).await?;
+                let first = found.first_file().map(Path::to_path_buf);
+                (format_find_text(&found), first.unwrap_or_default())
+            }
+            Self::Callers {
+                file,
+                symbol,
+                line_hint,
+                depth,
+            } => {
+                let callers = execute_callers(backend, &file, &symbol, line_hint, depth);
+                let summary = Box::pin(callers).await?;
+                (format_callers_text(&summary), file)
+            }
+            Self::Unused { path } => {
+                let summary = Box::pin(execute_unused(backend, &path)).await?;
+                (format_unused_text(&summary), path)
             }
             Self::Tests { files, run } => {
                 let tests = Box::pin(execute_tests(&files, run)).await?;
@@ -764,13 +934,15 @@ impl ToolCall {
     async fn run_check(
         path: Option<PathBuf>,
         dependents: bool,
+        hints: bool,
         backend: &ToolBackend,
     ) -> Result<(String, Option<PathBuf>)> {
         let requested = path.clone();
         let checked = async {
             // Searches directories, which must not hold up other requests.
             let resolve = move || {
-                let target = resolve_check_target(path.as_deref())?;
+                let mut target = resolve_check_target(path.as_deref())?;
+                target.with_hints = hints;
                 Ok::<_, CallwakeError>(if dependents {
                     target.with_dependents()
                 } else {
@@ -945,6 +1117,25 @@ fn describe(value: &Value) -> String {
     }
 }
 
+/// Splits `src/cart.ts:12` into the path and the line. Reports name places like that, some of them
+/// with a column or as `src/cart.ts:L12-L20`.
+fn split_place(text: String) -> (PathBuf, Option<u32>) {
+    let split = |text: &str| {
+        let (path, line) = text.rsplit_once(':')?;
+        let line = line.split('-').next()?;
+        let line = line.strip_prefix('L').unwrap_or(line).parse().ok()?;
+        // Not the letter of a drive.
+        (path.len() > 1).then(|| (path.to_string(), line))
+    };
+    let Some((path, line)) = split(&text) else {
+        return (text.into(), None);
+    };
+    match split(&path) {
+        Some((path, line)) => (path.into(), Some(line)),
+        None => (path.into(), Some(line)),
+    }
+}
+
 fn impact_options(args: &Arguments<'_>) -> ArgumentResult<ImpactOptions> {
     let defaults = ImpactOptions::default();
     Ok(ImpactOptions {
@@ -982,9 +1173,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_schema_exposes_exact_6_tools_within_token_budget() {
+    fn mcp_schema_exposes_exact_9_tools_within_token_budget() {
         let stats = mcp_tools_schema_stats();
-        assert_eq!(stats.tool_count, 6);
+        assert_eq!(stats.tool_count, 9);
         assert!(
             stats.chars < MAX_MCP_SCHEMA_CHARS,
             "MCP schema too large: {} chars (limit {})",
@@ -1007,40 +1198,79 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["check", "impact", "rename", "tests", "context", "outline"]
+            [
+                "check", "impact", "context", "outline", "rename", "delete", "tests", "review",
+                "unused"
+            ]
         );
         for (index, name) in names.into_iter().enumerate() {
-            assert!(INSTRUCTIONS.contains(name), "{name}");
             // Checking Rust code runs its build scripts.
             let reads_only = &payload["tools"][index]["annotations"]["readOnlyHint"];
-            let expected = !["check", "rename", "tests"].contains(&name);
+            let changes = ["check", "rename", "delete", "tests", "review"];
+            let expected = !changes.contains(&name);
             assert_eq!(reads_only == true, expected, "{name}");
         }
-        assert!(INSTRUCTIONS.chars().count() <= 400, "{INSTRUCTIONS}");
+        assert!(INSTRUCTIONS.chars().count() <= 240, "{INSTRUCTIONS}");
         assert!(!INSTRUCTIONS.contains("  "), "{INSTRUCTIONS}");
     }
 
     #[test]
-    fn schema_covers_every_impact_option() {
-        let payload = mcp_tools_list_result();
-        let properties = payload["tools"][1]["inputSchema"]["properties"]
-            .as_object()
-            .unwrap();
-        let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
-        names.sort_unstable();
-        assert_eq!(
-            names,
-            [
-                "exclude",
-                "file",
-                "limit",
-                "line_hint",
-                "offset",
-                "path_filter",
-                "summary_only",
-                "symbol"
-            ]
-        );
+    fn related_commands_share_a_tool() {
+        let name = |name: &str, arguments: Value| {
+            let call = ToolCall::parse(&json!({ "name": name, "arguments": arguments }));
+            call.map(|call| call.name())
+        };
+        let shop = json!({ "file": "a.py", "symbol": "f" });
+        assert_eq!(name("impact", shop.clone()), Ok("impact"));
+        let deep = json!({ "file": "a.py", "symbol": "f", "depth": 2 });
+        assert_eq!(name("impact", deep), Ok("callers"));
+        // Some clients fill in what the model has left out.
+        let zero = json!({ "file": "a.py", "symbol": "f", "depth": 0 });
+        assert_eq!(name("impact", zero), Ok("impact"));
+        assert_eq!(name("context", shop), Ok("context"));
+        for file in [Value::Null, json!("")] {
+            let arguments = json!({ "symbol": "Cart.total", "file": file });
+            assert_eq!(name("context", arguments), Ok("find"));
+        }
+        let rename = json!({ "file": "a.py", "symbol": "f", "new_name": "g" });
+        assert_eq!(name("rename", rename), Ok("rename"));
+        for target in ["lib/a.py", "b.py", "lib/", "lib\\"] {
+            let arguments = json!({ "file": "a.py", "new_name": target });
+            assert_eq!(name("rename", arguments), Ok("move"), "{target}");
+        }
+        // This was meant to rename something.
+        for symbol in [Value::Null, json!("")] {
+            let arguments = json!({ "file": "a.py", "symbol": symbol, "new_name": "g" });
+            let message = name("rename", arguments).unwrap_err();
+            assert!(message.contains("'symbol'"), "{message}");
+        }
+    }
+
+    #[test]
+    fn places_from_reports_are_understood() {
+        for (text, path, line) in [
+            ("src/a.py", "src/a.py", None),
+            ("src/a.py:12", "src/a.py", Some(12)),
+            ("src/a.py:12:5", "src/a.py", Some(12)),
+            ("src/a.py:L3-L9", "src/a.py", Some(3)),
+            ("src/a.py:3-9", "src/a.py", Some(3)),
+            ("C:/a.py", "C:/a.py", None),
+            ("C:\\a.py:7", "C:\\a.py", Some(7)),
+            ("C:7", "C:7", None),
+            ("a:b", "a:b", None),
+        ] {
+            let expected = (PathBuf::from(path), line);
+            assert_eq!(split_place(text.to_string()), expected, "{text}");
+        }
+        let arguments = json!({ "file": "a.py:3", "symbol": "f", "line_hint": 5 });
+        let call = ToolCall::parse(&json!({ "name": "delete", "arguments": arguments })).unwrap();
+        let expected = ToolCall::Delete {
+            file: "a.py".into(),
+            symbol: "f".to_string(),
+            line_hint: Some(5),
+            dry_run: false,
+        };
+        assert_eq!(call, expected);
     }
 
     #[test]
@@ -1158,7 +1388,10 @@ mod tests {
                 "'files': expected a list of paths",
             ),
             ("tests", json!({ "files": [] }), "argument 'files'"),
-            ("delete", json!({}), "Unknown tool: delete"),
+            ("delete", json!({ "file": "a.py" }), "argument 'symbol'"),
+            ("rename", json!({ "file": "a.py" }), "argument 'new_name'"),
+            ("move", json!({}), "Unknown tool: move"),
+            ("format", json!({}), "Unknown tool: format"),
         ] {
             let message = parse(name, arguments).unwrap_err();
             assert!(message.contains(problem), "{message}");
@@ -1174,7 +1407,8 @@ mod tests {
                 parse("check", arguments),
                 Ok(ToolCall::Check {
                     path: None,
-                    dependents: false
+                    dependents: false,
+                    hints: false
                 })
             );
         }
@@ -1188,6 +1422,13 @@ mod tests {
         assert_eq!(hint(json!(3)), Some(3));
         assert_eq!(hint(json!(3.0)), Some(3));
         assert_eq!(hint(Value::Null), None);
+        assert_eq!(
+            parse("review", json!({ "base": "" })),
+            Ok(ToolCall::Review {
+                base: DEFAULT_BASE.to_string(),
+                run: false
+            })
+        );
     }
 
     #[tokio::test]
@@ -1223,7 +1464,7 @@ mod tests {
         assert_eq!(lines[2]["result"], json!({ "resources": [] }));
         assert_eq!(lines[3]["result"], json!({ "resourceTemplates": [] }));
         assert_eq!(lines[4]["result"], json!({ "prompts": [] }));
-        assert_eq!(lines[5]["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(lines[5]["result"]["tools"].as_array().unwrap().len(), 9);
     }
 
     fn request(id: u32, method: &str, params: Value) -> String {
@@ -1341,6 +1582,7 @@ mod tests {
             let call = ToolCall::Check {
                 path: None,
                 dependents: false,
+                hints: false,
             };
             calls.start(json!(id), call, caller.clone(), token);
         }

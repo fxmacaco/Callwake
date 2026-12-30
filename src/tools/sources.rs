@@ -114,6 +114,81 @@ pub fn read_source_files<T: Send>(
     (found, results)
 }
 
+/// Reads the files below `dir` that are no source code but may name files or symbols of it, such as
+/// manifests, build scripts, templates and documentation. Returns them with what `read` makes of
+/// the text of each.
+pub(crate) fn read_other_files<T: Send>(
+    dir: &Path,
+    workspace_root: &Path,
+    read: impl Fn(&Path, String) -> T + Sync,
+) -> (Vec<PathBuf>, Vec<T>) {
+    let mut found = SourceFiles::default();
+    let mut candidates = Vec::new();
+    let is_wanted = |path: &Path, in_output: bool| !in_output && is_other_file(path);
+    walk_files(
+        dir,
+        workspace_root,
+        MAX_ENTRIES,
+        &mut found,
+        &is_wanted,
+        |_, path| candidates.push(path),
+    );
+    candidates.sort();
+    let results = keep_text_files(candidates, &mut found, &read);
+    (found.files, results)
+}
+
+fn is_other_file(path: &Path) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "astro",
+        "bat",
+        "bazel",
+        "cfg",
+        "clj",
+        "cmake",
+        "cs",
+        "gradle",
+        "graphql",
+        "groovy",
+        "htm",
+        "html",
+        "in",
+        "ini",
+        "ipynb",
+        "json",
+        "json5",
+        "jsonc",
+        "kt",
+        "kts",
+        "md",
+        "mdx",
+        "proto",
+        "properties",
+        "ps1",
+        "pyi",
+        "pyx",
+        "rst",
+        "scala",
+        "sh",
+        "svelte",
+        "swift",
+        "toml",
+        "txt",
+        "vue",
+        "xml",
+        "yaml",
+        "yml",
+    ];
+    let name = path.file_name().and_then(|name| name.to_str());
+    let name = name.unwrap_or_default().to_ascii_lowercase();
+    // Generated ones name everything, and compilation databases every file.
+    let is_generated = name.contains("lock") || name == "compile_commands.json";
+    match name.rsplit_once('.') {
+        Some((_, extension)) => !is_generated && EXTENSIONS.contains(&extension),
+        None => ["makefile", "dockerfile", "justfile", "procfile"].contains(&name.as_str()),
+    }
+}
+
 /// Returns the source files below `dir` that were written at `time` or later, without reading any.
 pub fn source_files_written_since(
     dir: &Path,
@@ -157,14 +232,21 @@ pub fn languages_in(dir: &Path) -> Vec<(Language, usize, PathBuf)> {
 
 /// Returns true if there is a source file below `dir` for which `is_wanted` returns true.
 pub fn has_source_file(dir: &Path, is_wanted: impl Fn(&Path) -> bool) -> bool {
-    let mut found = false;
+    find_source_file(dir, is_wanted).is_some()
+}
+
+/// Returns any source file below `dir` for which `is_wanted` returns true. None is read.
+pub(crate) fn find_source_file(dir: &Path, is_wanted: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let mut found = None;
     walk(
         dir,
         dir,
         MAX_ENTRIES,
         &mut SourceFiles::default(),
         |_, path| {
-            found = found || is_wanted(&path);
+            if found.is_none() && is_wanted(&path) {
+                found = Some(path);
+            }
         },
     );
     found
@@ -176,6 +258,26 @@ fn walk(
     workspace_root: &Path,
     max_entries: usize,
     found: &mut SourceFiles,
+    visit: impl FnMut(&fs::DirEntry, PathBuf),
+) {
+    walk_files(
+        dir,
+        workspace_root,
+        max_entries,
+        found,
+        &is_source_file,
+        visit,
+    );
+}
+
+/// Like [`walk`], but for all files for which `is_wanted` returns true. It is also told whether they
+/// are in a directory for build output.
+fn walk_files(
+    dir: &Path,
+    workspace_root: &Path,
+    max_entries: usize,
+    found: &mut SourceFiles,
+    is_wanted: &impl Fn(&Path, bool) -> bool,
     mut visit: impl FnMut(&fs::DirEntry, PathBuf),
 ) {
     let mut entries_left = max_entries;
@@ -208,7 +310,7 @@ fn walk(
                     }
                     let target = confine_path_to_workspace(&path, workspace_root);
                     if matches!(target, Err(CallwakeError::SecurityPolicy(_))) {
-                        found.skipped.outside += usize::from(is_source_file(&path, in_output));
+                        found.skipped.outside += usize::from(is_wanted(&path, in_output));
                         continue;
                     }
                     false
@@ -229,7 +331,7 @@ fn walk(
                     DirKind::Output => dirs.push((path, true)),
                     DirKind::Source => dirs.push((path, in_output)),
                 }
-            } else if is_source_file(&path, in_output) {
+            } else if is_wanted(&path, in_output) {
                 visit(&entry, path);
             }
         }

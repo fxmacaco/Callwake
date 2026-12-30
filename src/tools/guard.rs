@@ -30,6 +30,7 @@ use crate::tools::check::{execute_check_on, failed_check, short_reason, single_l
 use crate::tools::claude_hook::{shorten, CLIENT};
 use crate::tools::dependents::project_dir;
 use crate::tools::sources::source_files_written_since;
+use crate::tools::warm::{self, starts_slowly};
 use crate::tools::{format_path_display, ToolBackend};
 
 /// How often in a row Claude is held back, even if every attempt leads to other errors.
@@ -88,6 +89,8 @@ struct State {
     attempts: u32,
     /// What the user was told about files that could not be checked.
     explained: BTreeSet<String>,
+    /// The last file that was changed in a language whose server takes long to start.
+    last_slow: Option<PathBuf>,
 }
 
 /// What to do when Claude wants to finish.
@@ -117,6 +120,9 @@ impl State {
     fn needs_check(&mut self, changed: BTreeSet<PathBuf>) -> bool {
         if !self.reported.is_empty() && changed.is_empty() {
             return false;
+        }
+        if let Some(file) = changed.iter().rfind(|file| starts_slowly(file)) {
+            self.last_slow = Some(file.clone());
         }
         self.pending.extend(changed);
         !self.pending.is_empty()
@@ -292,13 +298,16 @@ fn forget_old_sessions(dir: &Path) {
     }
 }
 
-/// Notes that the user sent a message, which is when the work begins that has to be checked.
-pub(crate) fn begin_turn(event: &Value) -> Result<()> {
+/// Notes that the user sent a message, which is when the work begins that has to be checked, and
+/// starts the server that it will probably need. `dirs` are the directories that the session works in.
+pub(crate) async fn begin_turn(event: &Value, dirs: Vec<PathBuf>) -> Result<()> {
     if let Some(session) = Session::of(event) {
         let mut state = session.load();
         state.begin_turn(now_unix_ms());
         session.save(&state)?;
         forget_old_sessions(&sessions_dir());
+        let message = event["prompt"].as_str().unwrap_or_default().to_string();
+        warm::prepare(dirs, state.last_slow, message).await;
     }
     Ok(())
 }

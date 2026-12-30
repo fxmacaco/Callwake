@@ -238,7 +238,7 @@ footer { border-top: 1px solid var(--line); }
 <header class="top">
   <div class="wrap">
     <a class="lockup" href="#top" aria-label="Callwake, back to top"><img src="logo-dark.svg" width="32" height="32" alt="">Callwake</a>
-    <span class="ver mono">1.0.0</span>
+    <span class="ver mono">1.1.0</span>
     <details class="menu">
       <summary>Menu</summary>
       <nav aria-label="Sections">
@@ -379,7 +379,7 @@ footer { border-top: 1px solid var(--line); }
     </table>
     <table class="facts">
       <caption class="sr">Footprint of Callwake</caption>
-      <tr><th scope="row">MCP schema, all six tools</th><td>About 635 tokens at 4 characters each</td><td>2,540 chars</td></tr>
+      <tr><th scope="row">MCP schema, all nine tools</th><td>About 529 tokens at 4 characters each</td><td>2,115 chars</td></tr>
       <tr><th scope="row">Daemon status round trip</th><td>Windows 11, process start included, version 0.7.0</td><td>18.7 ms</td></tr>
       <tr><th scope="row">Binary</th><td>Windows x64, release archive unpacked</td><td>about 2.6 MB</td></tr>
     </table>
@@ -397,7 +397,7 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span></pre>
 <section class="ref" id="mcp">
   <div class="wrap">
     <h2>MCP server and CLI</h2>
-    <p>The same six tools are available to MCP clients and to you as commands. The full tool schema is 2,540 characters, about 635 tokens.</p>
+    <p>MCP clients get nine tools for the twelve commands. The full tool schema is 2,115 characters, about 529 tokens.</p>
     <div class="pair">
       <div>
         <h3>Connect an MCP client</h3>
@@ -416,13 +416,19 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span></pre>
         <p><code>callwake install <span class="nb">--print-config</span> json</code> prints the same snippet, and <code>toml</code> prints it for TOML clients.</p>
       </div>
       <div>
-        <h3>Six tools, six commands</h3>
-        <p>Each one is an MCP tool and a subcommand with the same name.</p>
+        <h3>Twelve commands</h3>
+        <p>For MCP clients, <code>move</code> is part of <code>rename</code>, <code>find</code> of <code>context</code>, and <code>callers</code> of <code>impact</code>. The others are tools with the same name.</p>
         <table class="list">
           <tr><th scope="row"><code>check</code></th><td>Diagnostics for a file or directory, errors first, up to 20</td></tr>
           <tr><th scope="row"><code>impact</code></th><td>References to a symbol, counted per file, production code first</td></tr>
           <tr><th scope="row"><code>rename</code></th><td>Renames a symbol in the whole project, and undoes it if that leads to new errors</td></tr>
+          <tr><th scope="row"><code>move</code></th><td>Moves a file and updates its imports, and undoes it if that leads to new errors</td></tr>
+          <tr><th scope="row"><code>delete</code></th><td>Deletes a function or type that nothing uses, or lists its users</td></tr>
           <tr><th scope="row"><code>tests</code></th><td>Finds and runs only the tests that depend on changed files</td></tr>
+          <tr><th scope="row"><code>review</code></th><td>Changed functions, their users, new errors and tests to run, before a commit</td></tr>
+          <tr><th scope="row"><code>find</code></th><td>Where a name is defined, with its code</td></tr>
+          <tr><th scope="row"><code>callers</code></th><td>Who calls a function, who calls those, and so on</td></tr>
+          <tr><th scope="row"><code>unused</code></th><td>Functions, types and constants that nothing uses</td></tr>
           <tr><th scope="row"><code>context</code></th><td>Type signature, documentation and definition of a symbol</td></tr>
           <tr><th scope="row"><code>outline</code></th><td>Symbols in a file with their line ranges</td></tr>
         </table>
@@ -431,7 +437,13 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span></pre>
           <pre id="cli">callwake check src/router.ts
 callwake impact src/router.ts match <span class="nb">--summary-only</span>
 callwake rename src/router.ts match lookup
+callwake move src/router.ts src/http/router.ts
+callwake delete src/router.ts oldMatch
 callwake tests src/router.ts
+callwake review
+callwake find Router.match
+callwake callers src/router.ts match
+callwake unused src
 callwake context src/router.ts match
 callwake outline src/router.ts</pre>
         </div>

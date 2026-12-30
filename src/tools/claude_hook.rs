@@ -53,7 +53,7 @@ pub async fn execute_claude_hook(max_wait: Duration) -> Result<()> {
         .map_err(io::Error::from)??;
     match event["hook_event_name"].as_str() {
         // Whatever this event prints would become part of the message of the user.
-        Some(PROMPT_EVENT) => return guard::begin_turn(&event),
+        Some(PROMPT_EVENT) => return guard::begin_turn(&event, session_dirs(&event)?).await,
         Some(STOP_EVENT) => {
             let dirs = session_dirs(&event)?;
             return match guard::review(&event, &dirs, max_wait).await? {

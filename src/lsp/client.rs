@@ -29,7 +29,7 @@ use crate::lsp::readiness::{
     SERVER_STATUS_METHOD,
 };
 use crate::lsp::untrusted::{initialization_options, python_problem, typescript_problem};
-use crate::lsp::uri::{normalize_uri, uri_to_path};
+use crate::lsp::uri::{normalize_uri, path_str_to_uri, uri_to_path};
 use crate::lsp::{clangd, java};
 
 /// Hard frame size cap (64 MB) for incoming and outgoing LSP JSON-RPC messages.
@@ -402,6 +402,8 @@ pub struct ServerCapabilities {
     pub diagnostic_provider: bool,
     /// The server passes requests on to `tsserver`, see [`TSSERVER_REQUEST_COMMAND`].
     pub tsserver_requests: bool,
+    /// The server knows what has to change when a file gets another path.
+    pub will_rename_files: bool,
     pub text_document_sync: TextDocumentSync,
 }
 
@@ -414,6 +416,7 @@ impl ServerCapabilities {
             tsserver_requests: caps["executeCommandProvider"]["commands"]
                 .as_array()
                 .is_some_and(|commands| commands.iter().any(|c| c == TSSERVER_REQUEST_COMMAND)),
+            will_rename_files: is_provided(&caps["workspace"]["fileOperations"]["willRename"]),
             text_document_sync: parse_text_document_sync(&caps["textDocumentSync"]),
         }
     }
@@ -1172,6 +1175,9 @@ impl LspClient {
                     "workspaceEdit": {
                         "documentChanges": true,
                         "resourceOperations": ["create", "rename", "delete"]
+                    },
+                    "fileOperations": {
+                        "willRename": true
                     }
                 },
                 "textDocument": {
@@ -1773,6 +1779,63 @@ impl LspClient {
         .await
     }
 
+    /// Asks what has to change when the file `uri` gets the path `new_uri`. Changes nothing. Returns
+    /// null if the server knows nothing about that.
+    pub async fn will_rename_file(&self, uri: &str, new_uri: &str) -> Result<Value> {
+        if self.capabilities.tsserver_requests {
+            return self.tsserver_file_edits(uri, new_uri).await;
+        }
+        // The server for Java does not tell that it knows.
+        if !self.capabilities.will_rename_files && self.language != Language::Java {
+            return Ok(Value::Null);
+        }
+        let files = json!([{ "oldUri": uri, "newUri": new_uri }]);
+        self.request_within(
+            "workspace/willRenameFiles",
+            json!({ "files": files }),
+            REFERENCES_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Like [`Self::will_rename_file`] for `tsserver`, whose answer is turned into a `WorkspaceEdit`.
+    async fn tsserver_file_edits(&self, uri: &str, new_uri: &str) -> Result<Value> {
+        let path =
+            |uri: &str| uri_to_path(uri).map(|path| path.to_string_lossy().replace('\\', "/"));
+        let arguments = json!({ "oldFilePath": path(uri)?, "newFilePath": path(new_uri)? });
+        let reply = self
+            .request_within(
+                "workspace/executeCommand",
+                json!({
+                    "command": TSSERVER_REQUEST_COMMAND,
+                    "arguments": ["getEditsForFileRename", arguments]
+                }),
+                REFERENCES_TIMEOUT,
+            )
+            .await?;
+        let files = reply["body"].as_array().ok_or_else(|| {
+            CallwakeError::Protocol("tsserver did not tell what has to change".to_string())
+        })?;
+        // It counts lines and columns from 1.
+        let position = |at: &Value| {
+            let from_zero = |value: &Value| value.as_u64().and_then(|value| value.checked_sub(1));
+            json!({ "line": from_zero(&at["line"]), "character": from_zero(&at["offset"]) })
+        };
+        let mut changes = serde_json::Map::new();
+        for file in files {
+            let edits = file["textChanges"].as_array().into_iter().flatten();
+            let edits = edits.map(|edit| {
+                json!({
+                    "range": { "start": position(&edit["start"]), "end": position(&edit["end"]) },
+                    "newText": edit["newText"]
+                })
+            });
+            let name = file["fileName"].as_str().unwrap_or_default();
+            changes.insert(path_str_to_uri(name)?, edits.collect());
+        }
+        Ok(json!({ "changes": changes }))
+    }
+
     pub async fn document_symbol(&self, uri: &str) -> Result<Value> {
         self.request(
             "textDocument/documentSymbol",
@@ -2070,6 +2133,9 @@ mod tests {
         assert!(!detailed.tsserver_requests);
         let commands = json!({ "commands": ["_other", "typescript.tsserverRequest"] });
         assert!(parse(json!({ "executeCommandProvider": commands })).tsserver_requests);
+        let files = json!({ "willRename": { "filters": [] } });
+        let caps = parse(json!({ "workspace": { "fileOperations": files } }));
+        assert!(caps.will_rename_files);
         let no_save = parse(json!({ "textDocumentSync": { "change": 1, "save": false } }));
         assert!(!no_save.text_document_sync.save);
     }
