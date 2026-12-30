@@ -264,7 +264,7 @@ It can also set `binary` to an absolute path, but only one listed in your global
 | `--exclude <pattern>` | `exclude` | Leave out matching files |
 | `--limit <n>` | `limit` | Reference lines to print, 30 by default and at most 500 |
 | `--offset <n>` | `offset` | Reference lines to skip |
-| `--line <n>` | `line_hint` | Line of the symbol, if its name occurs more than once |
+| `--line <n>` | `file` with a line, such as `src/cart.ts:12`, or `line_hint` | Line of the symbol, if its name occurs more than once |
 
 Several patterns are separated by commas. The CLI options can also be repeated, and the MCP arguments accept arrays. Patterns ignore case and apply to paths within the workspace:
 

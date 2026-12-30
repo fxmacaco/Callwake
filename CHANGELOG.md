@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [1.1.0] - 2026-12-29
+## [1.1.0] - 2026-12-30
 
 Callwake now helps with a change from start to end: it finds code by its name, shows who calls it, moves files and deletes what nothing uses, and sums up everything before a commit. It runs the tests of Java, C and C++ projects, and Java no longer starts with a long wait.
 
