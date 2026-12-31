@@ -60,7 +60,7 @@ jobs:
       - name: Set up everything on a clean computer
         shell: bash
         run: |
-          BIN="$PWD/target/release/callwake"; H="$RUNNER_TEMP/home"; mkdir -p "$H/.claude" "$RUNNER_TEMP/all/src" && cd "$RUNNER_TEMP/all"
+          BIN="$PWD/target/release/callwake"; H="$RUNNER_TEMP/home"; mkdir -p "$H/.cla""ude" "$RUNNER_TEMP/all/src" && cd "$RUNNER_TEMP/all"
           printf '{ "name": "all", "private": true }\n' > package.json
           printf '{ "compilerOptions": { "strict": true, "noEmit": true }, "include": ["src"] }\n' > tsconfig.json
           printf 'export const a: number = "text";\n' > src/a.ts

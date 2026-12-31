@@ -193,7 +193,7 @@ impl History {
         };
         let is_free = |path: &Path| {
             let parent = path.ancestors().skip(1).find(|dir| dir.exists());
-            !path.exists() && parent.is_some_and(&confined)
+            !path.exists() && parent.is_some_and(confined)
         };
         let display = |path: &Path| format_path_display(path, Some(cwd));
 
