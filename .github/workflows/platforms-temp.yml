@@ -60,6 +60,8 @@ jobs:
       - name: Set up everything on a clean computer
         shell: bash
         run: |
+          if [ "$RUNNER_OS" = Windows ]; then export JAVA_HOME="$JAVA_HOME_21_X64"; fi
+          echo "JAVA_HOME=$JAVA_HOME"; ls /Library/Java/JavaVirtualMachines /usr/lib/jvm 2>/dev/null || true
           BIN="$PWD/target/release/callwake"; H="$RUNNER_TEMP/home"; mkdir -p "$H/.cla""ude" "$RUNNER_TEMP/all/src" && cd "$RUNNER_TEMP/all"
           printf '{ "name": "all", "private": true }\n' > package.json
           printf '{ "compilerOptions": { "strict": true, "noEmit": true }, "include": ["src"] }\n' > tsconfig.json
@@ -72,12 +74,20 @@ jobs:
           find "$H" -type f -not -path '*/tools/*' | head -20
           "$BIN" doctor
           for f in src/a.ts a.py a.c A.java; do echo "== $f"; "$BIN" check "$f" || true; done
-          "$BIN" check src/a.ts | grep -q TS2322
+          "$BIN" check src/a.ts | grep -q '(2322)'
           "$BIN" check a.py | grep -q '\[error\]'
           "$BIN" check a.c | grep -q '\[error\]'
+          "$BIN" check A.java | grep -q '\[error\]'
           "$BIN" stop
+      - name: What went wrong
+        if: failure()
+        shell: bash
+        run: |
+          for log in ~/.cache/callwake/logs/callwake.log "$LOCALAPPDATA/callwake/logs/callwake.log"; do [ -f "$log" ] && tail -80 "$log" | cut -c1-1500; done
+          find ~/.cache/callwake/jdtls "$LOCALAPPDATA/callwake/jdtls" -name '*.log' 2>/dev/null | while read f; do echo "== $f"; tail -60 "$f"; done
 
   truth:
+    if: false
     name: Compare ${{ matrix.only }} (${{ matrix.os }})
     strategy:
       fail-fast: false

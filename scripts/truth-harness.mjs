@@ -601,19 +601,20 @@ function summarize(name, records) {
 // `concurrent` edits the code `editAfter` milliseconds into a check, and a bit later every round.
 // With `followed`, two more checks begin right before and after the edit.
 //
-// `busy` makes every check take at least `BUSY_MS`, however fast the machine is, by passing `fresh`
-// the amount of work. Otherwise checks end before the edit, and no answer is about the broken code.
+// `busy` makes every check take at least that many milliseconds, however fast the machine is, by
+// passing `fresh` the amount of work. It is later than the last edit during a check by more than
+// `ANSWER_DELAY_MS`. Otherwise checks end before the edit, and no answer is about the broken code.
 
 const FROZEN_TIME = new Date("2026-01-01T00:00:00Z");
 
 /** Answers are about the code at the time of the answer, give or take the end of the process. */
 const ANSWER_DELAY_MS = 250;
 
-/** Keep the compiler busy for about a second after it has read all files. `seed` defeats caches. */
-const slowRust = (seed) => `pub const SLOW: u64 = {\n    let mut x = ${seed}u64;\n    let mut i = 0;\n    while i < 100_000 {\n        x = x.wrapping_mul(31).wrapping_add(i);\n        i += 1;\n    }\n    x\n};\n`;
-
-/** Later than the last edit during a check by more than `ANSWER_DELAY_MS`. */
-const BUSY_MS = 800;
+/**
+ * Keep the compiler busy after it has read all files. `seed` defeats caches. A single constant must not
+ * take too long, or the compiler warns about it.
+ */
+const slowRust = (seed, copies = 1) => Array.from({ length: copies }, (_, copy) => `pub const SLOW_${copy}: u64 = {\n    let mut x = ${Math.abs(seed)}u64 + ${copy};\n    let mut i = 0;\n    while i < 100_000 {\n        x = x.wrapping_mul(31).wrapping_add(i);\n        i += 1;\n    }\n    x\n};\n`).join("");
 
 const slowTypeScript = (seed, copies = 1) => `type Orders<T extends string, U extends string = T> = [T] extends [never] ? "" : U extends U ? \`\${U}\${Orders<Exclude<T, U>>}\` : never;\nexport type Slow = [${Array.from({ length: copies }, (_, copy) => `Orders<"a" | "b" | "c" | "d" | "e" | "f" | "g" | "${seed}-${copy}">`).join(", ")}];\n`;
 
@@ -637,7 +638,8 @@ const REGRESSIONS = [
     ecosystem: "rust",
     name: "edit while the compiler runs for another check",
     base: { ...RUST.base, "src/lib.rs": "pub mod cart;\npub mod price;\npub mod slow;\n" },
-    fresh: (seed) => ({ "src/slow.rs": slowRust(seed) }),
+    fresh: (seed, copies) => ({ "src/slow.rs": slowRust(seed, copies) }),
+    busy: 1200,
     broken: rust("pub fn a(s: String) -> usize {\n    drop(s);\n    s.len()\n}"),
     target: "src/cart.rs",
     concurrent: true,
@@ -648,7 +650,8 @@ const REGRESSIONS = [
     ecosystem: "rust",
     name: "edit of another file while its directory is checked",
     base: { ...RUST.base, "src/lib.rs": "pub mod cart;\npub mod price;\npub mod slow;\n" },
-    fresh: (seed) => ({ "src/slow.rs": slowRust(seed) }),
+    fresh: (seed, copies) => ({ "src/slow.rs": slowRust(seed, copies) }),
+    busy: 1300,
     broken: { "src/price.rs": RUST_PRICE.replace("net + net / 5", "let text = String::new();\n    drop(text);\n    text.len() as i64") },
     target: ".",
     concurrent: true,
@@ -659,7 +662,7 @@ const REGRESSIONS = [
     name: `edit of a closed dependency in ${folder} during a check`,
     base: { ...withoutSources(TYPESCRIPT, ".ts"), [`${folder}/rates.ts`]: TS_RATE.fine, "src/user.ts": `import type { Slow } from "./slow";\n${TS_RATE_USER(`./${folder.slice(4)}/rates`.replace("//", "/"))}export const slow = (order: Slow): readonly string[] => order;\nexport const wrong = (order: Slow): Slow | 1 => order;\n` },
     fresh: (seed, copies) => ({ "src/slow.ts": slowTypeScript(seed, copies) }),
-    busy: true,
+    busy: 800,
     broken: { [`${folder}/rates.ts`]: TS_RATE.broken },
     target: "src/user.ts",
     concurrent: true,
@@ -723,8 +726,8 @@ async function runRegression(regression, index, temp) {
     for (let attempt = 1; regression.busy && attempt <= 8; attempt++) {
       worker.write(fresh(-attempt, effort), time);
       const { ms } = await worker.ask("check", target);
-      if (ms >= BUSY_MS) break;
-      effort += Math.ceil((effort * (BUSY_MS - ms)) / ms);
+      if (ms >= regression.busy) break;
+      effort += Math.ceil((effort * (regression.busy - ms)) / ms);
     }
     for (let round = 1; round <= ROUNDS; round++) {
       const working = fresh(round, effort);
