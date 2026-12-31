@@ -1,0 +1,128 @@
+name: Real servers (temporary)
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Install and set up (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the latest release without a terminal (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          export CALLWAKE_INSTALL_DIR="$RUNNER_TEMP/bin"
+          cat install.sh | sh
+          "$RUNNER_TEMP/bin/callwake" --version
+          "$RUNNER_TEMP/bin/callwake" mcp < <(sleep 20) > /dev/null &
+          sleep 2
+          sh install.sh
+          "$RUNNER_TEMP/bin/callwake" --version
+          if CALLWAKE_VERSION=9.9.9 sh install.sh; then echo "::error::installed a version that does not exist"; exit 1; fi
+          "$RUNNER_TEMP/bin/callwake" --version
+      - name: Install in a terminal, and answer no (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          export CALLWAKE_INSTALL_DIR="$RUNNER_TEMP/bin2"
+          mkdir -p "$RUNNER_TEMP/shop" && printf 'def total(n: int) -> int:\n    return n\n' > "$RUNNER_TEMP/shop/price.py"
+          script="$PWD/install.sh"; cd "$RUNNER_TEMP/shop"
+          if [ "$RUNNER_OS" = Linux ]; then
+            (sleep 25; printf 'n\n'; sleep 3; printf 'n\n'; sleep 3; printf 'n\n'; sleep 3) | timeout 120 script -qec "sh '$script'" /dev/null
+          else
+            (sleep 25; printf 'n\n'; sleep 3; printf 'n\n'; sleep 3; printf 'n\n'; sleep 3) | script -q /dev/null sh "$script"
+          fi
+          "$RUNNER_TEMP/bin2/callwake" --version
+      - name: Install on a clean computer (Windows PowerShell)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          callwake --version
+          if ([Environment]::GetEnvironmentVariable('Path', 'User') -notlike "*$env:LOCALAPPDATA\callwake*") { throw 'not in the PATH of the user' }
+      - name: Install again (PowerShell 7)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          & "$env:LOCALAPPDATA\callwake\callwake.exe" --version
+      - name: Build
+        run: cargo build --release --locked
+      - name: Set up everything on a clean computer
+        shell: bash
+        run: |
+          BIN="$PWD/target/release/callwake"; H="$RUNNER_TEMP/home"; mkdir -p "$H/.claude" "$RUNNER_TEMP/all/src" && cd "$RUNNER_TEMP/all"
+          printf '{ "name": "all", "private": true }\n' > package.json
+          printf '{ "compilerOptions": { "strict": true, "noEmit": true }, "include": ["src"] }\n' > tsconfig.json
+          printf 'export const a: number = "text";\n' > src/a.ts
+          printf 'a: int = "text"\n' > a.py
+          printf 'int main(void) { return missing; }\n' > a.c
+          printf 'class A { int a = "text"; }\n' > A.java
+          "$BIN" setup --dry-run --home "$H"
+          "$BIN" setup --yes --trust --home "$H"
+          find "$H" -type f -not -path '*/tools/*' | head -20
+          "$BIN" doctor
+          for f in src/a.ts a.py a.c A.java; do echo "== $f"; "$BIN" check "$f" || true; done
+          "$BIN" check src/a.ts | grep -q TS2322
+          "$BIN" check a.py | grep -q '\[error\]'
+          "$BIN" check a.c | grep -q '\[error\]'
+          "$BIN" stop
+
+  truth:
+    name: Compare ${{ matrix.only }} (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        only: ["rust,typescript,python", csharp, kotlin]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build
+        run: cargo build --release --locked
+      - name: Install servers for Rust, TypeScript and Python
+        if: startsWith(matrix.only, 'rust')
+        run: |
+          rustup component add rust-analyzer
+          npm install --prefix "$RUNNER_TEMP/npm" typescript@6 typescript-language-server pyright
+          echo "$RUNNER_TEMP/npm/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Install the server for C#
+        if: matrix.only == 'csharp'
+        run: |
+          dotnet --list-sdks
+          if ! dotnet --list-sdks | grep -q '^10\.'; then
+            curl -fsSL https://dot.net/v1/dotnet-install.sh -o "$RUNNER_TEMP/dotnet-install.sh"
+            bash "$RUNNER_TEMP/dotnet-install.sh" --channel 10.0 --install-dir "$RUNNER_TEMP/dotnet"
+            echo "$RUNNER_TEMP/dotnet" >> "$GITHUB_PATH"; echo "DOTNET_ROOT=$RUNNER_TEMP/dotnet" >> "$GITHUB_ENV"
+            export PATH="$RUNNER_TEMP/dotnet:$PATH" DOTNET_ROOT="$RUNNER_TEMP/dotnet"
+          fi
+          dotnet tool install roslyn-language-server --version 5.13.0-1.26514.10 --tool-path "$RUNNER_TEMP/cs"
+          echo "$RUNNER_TEMP/cs" >> "$GITHUB_PATH"
+      - name: Install the server for Kotlin
+        if: matrix.only == 'kotlin'
+        run: |
+          base=https://download.jetbrains.com/language-server/kotlin-server/271.6135.0
+          if [ "$RUNNER_OS" = Linux ]; then file=kotlin-server-271.6135.0.tar.gz; else file=kotlin-server-271.6135.0-aarch64.sit; fi
+          mkdir -p "$RUNNER_TEMP/kt" "$RUNNER_TEMP/wrapper" && cd "$RUNNER_TEMP"
+          curl -fsSL "$base/$file" -o "$file"; curl -fsSL "$base/$file.sha256" -o "$file.sha256"
+          want=$(cut -d' ' -f1 "$file.sha256"); have=$(shasum -a 256 "$file" | cut -d' ' -f1); test "$want" = "$have"
+          if [ "$RUNNER_OS" = Linux ]; then tar -xzf "$file" -C kt; else unzip -q "$file" -d kt; fi
+          server=$(find kt -name intellij-server -type f | head -1); ls -l "$server"
+          echo "$RUNNER_TEMP/$(dirname "$server")" >> "$GITHUB_PATH"
+          java -version; cd wrapper; touch settings.gradle
+          curl -fsSL https://services.gradle.org/distributions/gradle-9.8.2-bin.zip -o g.zip && unzip -q g.zip && ./gradle-9.8.2/bin/gradle wrapper --gradle-version 9.8.2 -q && ./gradlew --version
+      - name: Compare
+        run: node scripts/truth-harness.mjs --bin target/release/callwake --only "${{ matrix.only }}" --runs 96 --rounds 10 --workers 2 --json truth.json | tee truth.txt; exit "${PIPESTATUS[0]}"
+      - name: What went wrong
+        if: failure()
+        run: node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync("truth.json")), null, 1).slice(0, 9000))'; ls -d /tmp/idea-system* "${TMPDIR:-/tmp}"/idea-system* 2>/dev/null | wc -l
