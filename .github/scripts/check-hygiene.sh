@@ -21,7 +21,7 @@ CLIENT_TARGET_PATTERN="\\b(Grok|xAI|Anthropic|OpenAI|Cursor|Claude|Codex|Antigra
 
 is_client_target_allowed_file() {
   case "$1" in
-    src/install/*|src/tools/claude_hook.rs|src/tools/guard.rs|src/cli.rs|src/cli/*|src/stats/*|src/mcp/*|src/ui/*|tests/*|README.md|CHANGELOG.md|docs/*|skills/*|llms.txt|site/llms.txt)
+    src/install/*|src/tools/before.rs|src/tools/claude_hook.rs|src/tools/guard.rs|src/cli.rs|src/cli/*|src/stats/*|src/mcp/*|src/ui/*|tests/*|README.md|CHANGELOG.md|docs/*|skills/*|llms.txt|site/llms.txt)
       return 0
       ;;
     *)

@@ -160,7 +160,7 @@ pub struct DocumentSyncState {
     changes: u64,
     /// How many of these may affect diagnostics.
     edits: u64,
-    /// Changed files that are not open and that `tsserver` has not read again yet.
+    /// Changed files that are not open and that the server has not read again yet.
     unread: BTreeSet<PathBuf>,
 }
 
@@ -927,6 +927,19 @@ pub fn is_relevant(path: &Path, language: Language) -> bool {
                 name,
                 Some("pom.xml" | "gradle.properties" | "gradle-wrapper.properties")
             );
+    }
+    if language == Language::Kotlin {
+        return is_relevant(path, Language::Java) || extension == Some("kt");
+    }
+    if language == Language::CSharp {
+        let name = path.file_name().and_then(|name| name.to_str());
+        if matches!(name, Some("project.assets.json" | "global.json")) {
+            return true;
+        }
+        // Builds write C# to this directory.
+        let is_generated = path.components().any(|part| part.as_os_str() == "obj");
+        let extensions = ["cs", "csproj", "sln", "slnx", "props", "targets"];
+        return !is_generated && extension.is_some_and(|end| extensions.contains(&end));
     }
     Language::from_path(path).is_ok()
         || matches!(extension, Some("json" | "toml" | "cfg" | "mod" | "work"))

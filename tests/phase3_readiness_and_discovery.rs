@@ -320,7 +320,7 @@ fn mcp_marks_incomplete_results_and_filters_references() {
     assert_eq!(
         filtered,
         "References for 'shared' (2 total across 1 files, 2 filtered out):\nsrc/uses (2)\n  \
-         src/uses:2:1\n...and 1 more (next: offset 1; fewer: path_filter, exclude)"
+         src/uses:2:1\n...and 1 more (next: offset 1; fewer: path_filter, exclude, summary_only)"
     );
     drop(stdin);
     server.wait().expect("MCP server exits");

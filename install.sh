@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 # callwake installer for macOS and Linux (x86_64 & arm64)
 # Usage: curl -fsSL https://raw.githubusercontent.com/fxmacaco/callwake/main/install.sh | sh
+# Then starts `callwake setup`, which asks before it changes anything. CALLWAKE_NO_SETUP=1 skips it.
 set -eu
 
 REPO="fxmacaco/callwake"
@@ -151,9 +152,12 @@ main() {
   esac
 
   say ""
-  say "Next steps:"
-  say "  callwake doctor"
-  say "  callwake install --dry-run"
+  # The script itself may come from standard input, so the answers have to come from the terminal.
+  if [ -z "${CALLWAKE_NO_SETUP:-}" ] && [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
+    "$dest" setup </dev/tty
+  else
+    say "Next step, in the directory with your projects: callwake setup"
+  fi
 }
 
 main "$@"

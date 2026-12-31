@@ -287,7 +287,27 @@ pub fn defined_names(content: &str, language: Language) -> Vec<(String, u32)> {
 fn looks_like_typed_function(line: &str, start: usize, end: usize, language: Language) -> bool {
     /// They are followed by an expression and not by a name.
     const NO_TYPES: &[&str] = &[
-        "return", "new", "else", "throw", "case", "do", "goto", "delete", "assert", "yield",
+        "return",
+        "new",
+        "else",
+        "throw",
+        "case",
+        "do",
+        "goto",
+        "delete",
+        "assert",
+        "yield",
+        "namespace",
+        "is",
+        "as",
+        "in",
+        "await",
+        "when",
+        "and",
+        "or",
+        "not",
+        "using",
+        "where",
     ];
     let before = line[..start].trim_end();
     let after = line[end..].trim_start();
@@ -295,7 +315,23 @@ fn looks_like_typed_function(line: &str, start: usize, end: usize, language: Lan
         // `func (c *Cart) total(`
         return before.starts_with("func (") && before.ends_with(')');
     }
-    if !matches!(language, Language::Java | Language::C | Language::Cpp) {
+    if language == Language::Kotlin {
+        // `fun Cart.total(`, `fun <T> total(` and `infix fun plus(`
+        let head = before.trim_end_matches(['.', '?']).split("fun ").last();
+        let is_receiver = |c: char| is_ident_char(c) || " <>,.?*:".contains(c);
+        let is_function =
+            before.contains("fun ") && head.is_some_and(|h| h.chars().all(is_receiver));
+        return is_function && after.starts_with('(');
+    }
+    let is_member = |after: &str| match language {
+        // Properties and generic methods.
+        Language::CSharp => after.starts_with(['(', '{', '<']) || after.starts_with("=>"),
+        _ => after.starts_with('('),
+    };
+    if !matches!(
+        language,
+        Language::Java | Language::CSharp | Language::C | Language::Cpp
+    ) {
         return false;
     }
     // `Cart::total` belongs to a type as well.
@@ -306,7 +342,7 @@ fn looks_like_typed_function(line: &str, start: usize, end: usize, language: Lan
     let word = before.rsplit(|c| !is_ident_char(c)).next();
     let is_type = before.ends_with(['>', ']'])
         || word.is_some_and(|word| !word.is_empty() && !NO_TYPES.contains(&word));
-    is_type && after.starts_with('(')
+    is_type && is_member(after)
 }
 
 fn best_occurrence<'a>(
@@ -493,6 +529,11 @@ fn looks_like_declaration(line: &str, byte_col: usize) -> bool {
         "let",
         "var",
         "func",
+        "fun",
+        "val",
+        "object",
+        "typealias",
+        "record",
         "export",
         "async",
     ];
@@ -502,7 +543,26 @@ fn looks_like_declaration(line: &str, byte_col: usize) -> bool {
         .next()
         .unwrap_or_default();
     // Not the lifetime in `&'static str`.
-    DECL_KEYWORDS.contains(&word) && !prefix.ends_with("'static")
+    if !DECL_KEYWORDS.contains(&word) || prefix.ends_with("'static") {
+        return false;
+    }
+    // `static Cart total(` declares something else than `Cart`.
+    !(matches!(word, "static" | "const" | "async") && is_type_of_next(&line[byte_col..]))
+}
+
+/// Returns true if `code` starts with a type and the name of what has it.
+fn is_type_of_next(code: &str) -> bool {
+    let mut rest = code.trim_start_matches(|c| is_ident_char(c) || c == '.');
+    if rest.starts_with('<') {
+        let mut depth = 0;
+        let end = rest.find(|c| {
+            depth += i32::from(c == '<') - i32::from(c == '>');
+            depth == 0
+        });
+        rest = end.map_or("", |end| &rest[end + 1..]);
+    }
+    let name = rest.trim_start_matches(['[', ']', '?', '*', '&', ' ']);
+    name.len() < rest.len() && name.starts_with(|c: char| c.is_alphabetic() || c == '_')
 }
 
 /// Returns true if the identifier at `start..end` of the masked TypeScript or JavaScript
@@ -601,6 +661,29 @@ export const run = (router: Router<any>) => {
   router.match('GET', '/')
 }
 ";
+
+    #[test]
+    fn names_of_csharp_and_kotlin_are_found() {
+        let names = |text: &str, language| {
+            let names = defined_names(text, language).into_iter();
+            names.map(|(name, _)| name).collect::<Vec<_>>().join(" ")
+        };
+        let csharp = "namespace Shop;\npublic record Price(int Cents);\nclass Cart {\n  \
+                      public int Total { get; set; }\n  public Cart(int a) { Total = a; }\n  \
+                      public static T First<T>(List<T> a) => a[0];\n  async Task Run() {\n    \
+                      await Send(1);\n    return Sum(2);\n  }\n}\n";
+        assert_eq!(
+            names(csharp, Language::CSharp),
+            "Price Cart Total Cart First Run"
+        );
+        let kotlin = "package shop\ndata class Price(val cents: Int)\nobject Shop\n\
+                      fun total(a: Int) = add(a)\nfun <T> List<T>.second(): T = get(1)\n\
+                      typealias Prices = List<Price>\n";
+        assert_eq!(
+            names(kotlin, Language::Kotlin),
+            "Price cents Shop total second Prices"
+        );
+    }
 
     #[test]
     fn definitions_are_told_from_uses() {

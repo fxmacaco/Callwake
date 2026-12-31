@@ -6,6 +6,36 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+Callwake now speaks up at the right moment: it offers an outline before a huge file is read, and only holds Claude Code back for errors that it has caused. It describes a project in a page, adds missing imports, takes changes back, finds files and libraries that nothing uses, and learns C# and Kotlin. The list of MCP tools has not become longer.
+
+### Upgrading
+
+- Run `callwake install --client claude --with-hook` again to add the new `PreToolUse` event to Claude Code.
+
+### Added
+
+- **`callwake map`**, or `outline` of a directory for MCP, describes a project in about a page: its languages, where it starts, and the files that others need most, with what these are for.
+- **`callwake check --fix`**, or `fix` for the MCP tool, adds missing imports and removes unused ones. An import is only added if it is clear which one is meant, and new errors undo everything.
+- **`callwake undo`** takes back the last rename, move, deletion or correction of imports, unless the files were changed since. The MCP tools `rename`, `delete` and `check` accept `undo`.
+- **`callwake unused`** also lists files that nothing imports, and libraries in `package.json`, `Cargo.toml`, `pyproject.toml`, `requirements.txt` and `go.mod` that nothing names.
+- **C#** with `roslyn-language-server` of Microsoft or `csharp-ls`, and **Kotlin** with `kotlin-lsp` of JetBrains. As with Java, only in trusted projects, because loading one runs its build. `callwake tests` knows `dotnet test`, and Gradle and Maven for Kotlin.
+- `context`, `outline` and `find` take several names or files in one call. For MCP, separate them with commas.
+- Before Claude Code reads a file with 500 lines or more as a whole, it gets the outline of it once, and can then read the lines that it needs, or everything after all.
+- `docs/BENCHMARKS.md` compares three whole tasks that Claude Code did with and without Callwake.
+- The install scripts start `callwake setup`, which asks before it changes anything. `CALLWAKE_NO_SETUP=1` skips that.
+
+### Changed
+
+- Claude Code is only held back at the end for errors that its edits have caused. Those that were there before are counted, and you are told once.
+- With the hooks of Claude Code, the server for every language starts when you send a message, and not only the one for Java.
+- `callwake setup` asks for a directory when it is started in the home directory, instead of looking through everything in it.
+- `callers` lists every line of a call and says when the answer is complete, and `rename` lists the changed lines instead of their number. In a test, agents had searched for both again to make sure.
+
+### Fixed
+
+- After a Java file was deleted, or a class in a file with another name was used, `check --dependents`, `review` and the hook at the end left out files in the same package that still used it, and could report that all was well.
+- The type in `static Cart total()` was taken for a definition of `Cart`.
+
 ## [1.1.0] - 2026-12-30
 
 Callwake now helps with a change from start to end: it finds code by its name, shows who calls it, moves files and deletes what nothing uses, and sums up everything before a commit. It runs the tests of Java, C and C++ projects, and Java no longer starts with a long wait.

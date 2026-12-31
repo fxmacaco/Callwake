@@ -379,7 +379,7 @@ footer { border-top: 1px solid var(--line); }
     </table>
     <table class="facts">
       <caption class="sr">Footprint of Callwake</caption>
-      <tr><th scope="row">MCP schema, all nine tools</th><td>About 529 tokens at 4 characters each</td><td>2,115 chars</td></tr>
+      <tr><th scope="row">MCP schema, all nine tools</th><td>About 528 tokens at 4 characters each</td><td>2,110 chars</td></tr>
       <tr><th scope="row">Daemon status round trip</th><td>Windows 11, process start included, version 0.7.0</td><td>18.7 ms</td></tr>
       <tr><th scope="row">Binary</th><td>Windows x64, release archive unpacked</td><td>about 2.6 MB</td></tr>
     </table>
@@ -397,7 +397,7 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span></pre>
 <section class="ref" id="mcp">
   <div class="wrap">
     <h2>MCP server and CLI</h2>
-    <p>MCP clients get nine tools for the twelve commands. The full tool schema is 2,115 characters, about 529 tokens.</p>
+    <p>MCP clients get nine tools for the fourteen commands. The full tool schema is 2,110 characters, about 528 tokens.</p>
     <div class="pair">
       <div>
         <h3>Connect an MCP client</h3>
@@ -416,8 +416,8 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span></pre>
         <p><code>callwake install <span class="nb">--print-config</span> json</code> prints the same snippet, and <code>toml</code> prints it for TOML clients.</p>
       </div>
       <div>
-        <h3>Twelve commands</h3>
-        <p>For MCP clients, <code>move</code> is part of <code>rename</code>, <code>find</code> of <code>context</code>, and <code>callers</code> of <code>impact</code>. The others are tools with the same name.</p>
+        <h3>Fourteen commands</h3>
+        <p>For MCP clients, <code>move</code> is part of <code>rename</code>, <code>find</code> of <code>context</code>, <code>callers</code> of <code>impact</code>, and <code>map</code> of <code>outline</code>. <code>undo</code> is an option of those that change code. The others are tools with the same name.</p>
         <table class="list">
           <tr><th scope="row"><code>check</code></th><td>Diagnostics for a file or directory, errors first, up to 20</td></tr>
           <tr><th scope="row"><code>impact</code></th><td>References to a symbol, counted per file, production code first</td></tr>
@@ -439,6 +439,8 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span>
 callwake rename src/router.ts match lookup
 callwake move src/router.ts src/http/router.ts
 callwake delete src/router.ts oldMatch
+callwake undo
+callwake map
 callwake tests src/router.ts
 callwake review
 callwake find Router.match
@@ -460,6 +462,8 @@ callwake outline src/router.ts</pre>
           <tr><th scope="row">Rust</th><td><code>rust-analyzer</code>, and <code>cargo</code> for <code>check</code></td></tr>
           <tr><th scope="row">Go</th><td><code>gopls</code></td></tr>
           <tr><th scope="row">Java</th><td><code>jdtls</code>, in projects that you trust</td></tr>
+          <tr><th scope="row">Kotlin</th><td><code>kotlin-lsp</code>, in projects that you trust</td></tr>
+          <tr><th scope="row">C#</th><td><code>roslyn-language-server</code>, <code>csharp-ls</code>, in projects that you trust</td></tr>
           <tr><th scope="row">C, C++</th><td><code>clangd</code></td></tr>
         </table>
       </div>

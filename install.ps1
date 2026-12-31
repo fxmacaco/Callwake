@@ -1,5 +1,6 @@
 # callwake installer for Windows (x64 & ARM64)
 # Usage: irm https://raw.githubusercontent.com/fxmacaco/callwake/main/install.ps1 | iex
+# Then starts `callwake setup`, which asks before it changes anything. CALLWAKE_NO_SETUP=1 skips it.
 $ErrorActionPreference = 'Stop'
 
 $Repo = 'fxmacaco/callwake'
@@ -161,11 +162,14 @@ try {
     Write-Host ""
     Write-Host "Installed callwake $version to $destPath"
     Write-Host ""
-    Write-Host "Next steps:"
-    Write-Host "  callwake doctor"
-    Write-Host "  callwake install --dry-run"
 } finally {
     if (Test-Path $tmpDir) {
         Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+if ($env:CALLWAKE_NO_SETUP -or [Console]::IsInputRedirected) {
+    Write-Host "Next step, in the directory with your projects: callwake setup"
+} else {
+    & $destPath setup
 }

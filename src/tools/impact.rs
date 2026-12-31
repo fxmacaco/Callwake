@@ -296,7 +296,7 @@ pub fn summarize_impact(
         Some(format!("No references from offset {} on.", options.offset))
     } else if truncated_count > 0 {
         Some(format!(
-            "...and {truncated_count} more (next: offset {next_offset}; fewer: path_filter, exclude)"
+            "...and {truncated_count} more (next: offset {next_offset}; fewer: path_filter, exclude, summary_only)"
         ))
     } else {
         None
@@ -511,7 +511,9 @@ mod tests {
         );
         let text = format_impact_text(&first);
         assert!(
-            text.ends_with("...and 15 more (next: offset 30; fewer: path_filter, exclude)"),
+            text.ends_with(
+                "...and 15 more (next: offset 30; fewer: path_filter, exclude, summary_only)"
+            ),
             "{text}"
         );
 

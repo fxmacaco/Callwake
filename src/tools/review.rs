@@ -2,6 +2,7 @@
 //! with the code now, and which tests to run.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -17,7 +18,7 @@ use crate::lsp::fuzzy::{defined_names, strongest_mention, Mention};
 use crate::lsp::uri::{display_path, uri_to_path};
 use crate::tools::affected::{execute_tests_in, format_tests_text, AffectedTests, TestOutcome};
 use crate::tools::callers::{is_import, uses_of};
-use crate::tools::changes::{changes_since, ChangedFile, FileState};
+use crate::tools::changes::{changes_since, ChangedFile, FileState, Hunk};
 use crate::tools::check::{describe_files, execute_check_on, format_check_text, CheckTarget};
 use crate::tools::delete::Definition;
 use crate::tools::outline::{format_lines, is_name, symbols_of_all, OutlineSymbol};
@@ -143,8 +144,7 @@ pub async fn execute_review(
     let files: Vec<PathBuf> = sources.iter().map(|file| file.path.clone()).collect();
     let check = async {
         let (root, files) = (root.clone(), files.clone());
-        let target = spawn_blocking(move || CheckTarget::of_changes(root, files));
-        match target.await.map_err(std::io::Error::from)? {
+        match CheckTarget::of_changes(root, files).await {
             Some(target) => execute_check_on(backend, &target).await.map(Some),
             None => Ok(None),
         }
@@ -338,11 +338,12 @@ fn add_changes(
     let is_new = file.hunks.iter().any(|hunk| {
         hunk.added > 0 && hunk.touches(symbol.name_line, symbol.name_line) && !was_known
     });
-    let signature_end = signature_end(symbol, lines);
-    let has_new_signature = file
-        .hunks
-        .iter()
-        .any(|hunk| hunk.removed > 0 && hunk.touches(symbol.name_line, signature_end));
+    let signature = symbol.name_line..=signature_end(symbol, lines);
+    let has_new_signature = file.hunks.iter().any(|hunk| {
+        hunk.removed > 0
+            && hunk.touches(*signature.start(), *signature.end())
+            && !keeps_signature(hunk, signature.clone(), lines, &file.removed)
+    });
     let what = if is_new {
         What::New
     } else if has_new_signature {
@@ -388,6 +389,27 @@ fn add_changes(
             out,
         );
     }
+}
+
+/// Returns true if `hunk` only changes what follows the `signature` in the same line, such as the
+/// value in `int Total() => 3;`.
+fn keeps_signature(
+    hunk: &Hunk,
+    signature: RangeInclusive<u32>,
+    lines: &[&str],
+    removed: &str,
+) -> bool {
+    let head = |line: &str| {
+        let end = line.find("=>").or_else(|| line.find('{'))?;
+        Some(line[..end].trim().to_string()).filter(|head| !head.is_empty())
+    };
+    let old: Vec<_> = removed.lines().filter_map(head).collect();
+    let mut changed = signature.filter(|line| hunk.touches(*line, *line));
+    hunk.added == hunk.removed
+        && changed.all(|line| {
+            let head = lines.get(line as usize - 1).and_then(|line| head(line));
+            head.is_some_and(|head| old.contains(&head))
+        })
 }
 
 /// Returns the last line of the part that tells how to use `symbol`.
@@ -745,6 +767,24 @@ def same():
         let mut reviews = [(&file, changes), (&file, vec![other])];
         forget_moved(&mut reviews);
         assert_eq!(reviews[0].1.len(), 4);
+    }
+
+    #[test]
+    fn a_new_value_is_no_new_signature() {
+        let text = "int Total(int a) => a + 1;\n";
+        let symbols = [symbol("method", "Total", (1, 1), &[])];
+        let what = |removed: &str| {
+            let file = ChangedFile {
+                path: PathBuf::from("A.cs"),
+                state: FileState::Modified,
+                hunks: vec![hunk(1, 1, removed.lines().count() as u32)],
+                removed: removed.to_string(),
+            };
+            symbol_changes(&file, &symbols, text, false)[0].what
+        };
+        assert_eq!(what("int Total(int a) => a;\n"), What::Changed);
+        assert_eq!(what("int Total(int b) => b;\n"), What::Signature);
+        assert_eq!(what("int Total(\n  int a) => a;\n"), What::Signature);
     }
 
     #[test]

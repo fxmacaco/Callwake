@@ -86,7 +86,7 @@ An old binary somewhere on `PATH` can therefore never replace a newer daemon.
 | Channel | Unix domain socket `callwake.sock` in `$XDG_RUNTIME_DIR/callwake` or `~/.cache/callwake` | Named pipe `\\.\pipe\callwake-<user-hash>` |
 | Access | Socket `0600`, directory `0700` | Access list with only the user's SID, remote clients rejected |
 
-A frame is a 4-byte big-endian length followed by JSON, at most 64 MiB. The methods are `lsp/check`, `lsp/impact`, `lsp/rename`, `lsp/move`, `lsp/context`, `lsp/outline`, `lsp/warm`, `daemon/status`, `daemon/shutdown`, `daemon/ping` and `daemon/cancel`.
+A frame is a 4-byte big-endian length followed by JSON, at most 64 MiB. The methods are `lsp/check`, `lsp/impact`, `lsp/rename`, `lsp/move`, `lsp/context`, `lsp/outline`, `lsp/imports`, `lsp/warm`, `daemon/status`, `daemon/shutdown`, `daemon/ping` and `daemon/cancel`.
 
 A client uses one connection for all of its requests, including concurrent ones. The CLI opens it for a command, and the MCP server keeps it until the daemon is replaced. The daemon works on up to 32 requests of a connection at a time and holds up to 1,024. Responses are sent as they finish and matched by `id`.
 
@@ -147,7 +147,7 @@ The daemon and the servers do not inherit the environment. `src/environment.rs` 
 
 Most servers answer while they are still loading, from whatever they know by then, and the answer looks complete. Every result of `check` therefore has a status, defined in `src/lsp/verdict.rs`: `complete`, `partial`, `stale` or `unavailable`. An unknown status counts as `partial`, and only `complete` may be shown as clean. Three modules decide which one it is.
 
-**`src/lsp/readiness.rs`** tracks whether the project has been loaded. Each server announces it differently: `rust-analyzer` with its `quiescent` status, Pyright and BasedPyright with a log message about the source files found, `vtsls` and `typescript-language-server` with the end of a progress report. `jdtls` sends a status once it has imported the build. TypeScript 7 loads what it needs before it answers, so that nothing has to be waited for, and `clangd` takes each file on its own. Requests wait for that signal, by default up to 30 seconds for Rust, 20 for Go, C and C++, 45 for Java and 15 for the others (`CALLWAKE_INDEXING_TIMEOUT_SECS`). After that, the partial answer is returned and marked as `indexing`.
+**`src/lsp/readiness.rs`** tracks whether the project has been loaded. Each server announces it differently: `rust-analyzer` with its `quiescent` status, Pyright and BasedPyright with a log message about the source files found, `vtsls` and `typescript-language-server` with the end of a progress report. `jdtls` sends a status once it has imported the build, and the C# server of Microsoft a notification once it has loaded all projects. `kotlin-lsp` reports when it has imported the build, but finds no errors in anything for some seconds after that, so `src/lsp/kotlin.rs` runs its command `wait-for-highwatermark` before each question. TypeScript 7 loads what it needs before it answers, so that nothing has to be waited for, and `clangd` takes each file on its own. Requests wait for that signal, by default up to 30 seconds for Rust, 20 for Go, C and C++, 45 for Java and Kotlin, 40 for C# and 15 for the others (`CALLWAKE_INDEXING_TIMEOUT_SECS`). After that, the partial answer is returned and marked as `indexing`.
 
 **`src/lsp/settle.rs`** decides how long `check` waits for diagnostics. Servers push them, return them on request, or both, and `src/lsp/diagnostics.rs` merges the two. What was pushed before the latest edit is not taken for its result. A warm server gets up to two seconds to report on an edited file. TypeScript servers that only push can never be `complete`, because they report in parts without saying which one is the last. A broken `tsconfig.json` or Pyright configuration, which the servers replace by defaults, makes the result `partial`.
 
@@ -186,11 +186,15 @@ LSP requests take a position, but callers know names. `resolve_symbol` in `src/l
 
 `src/tools/unused.rs` works the other way round. It asks for the symbols of each file, and counts where their names occur in the code of the whole project. A name that only one thing has and that occurs nowhere else is unused. If several things share a name, the server says which one each place means, and a place that it does not know counts as a use of all of them. What only unused code uses is unused as well. Names in strings and in other kinds of files are left out, because something may call them by name, and so are entry points, overridden methods and functions with a decorator or annotation that registers them.
 
+`src/tools/leftovers.rs` adds files that nothing imports, from the same graph as the dependents, and libraries that the manifest of a package lists but nothing names.
+
+`src/tools/map.rs` describes a project from that graph alone, without a language server. `src/tools/several.rs` splits a list of names or files, and answers them one after the other.
+
 ## Dependents, changes and tests
 
-No language server can be asked which files import another one, and a check of the whole project after each edit takes too long. `src/tools/dependents.rs` reads the source files instead and follows their imports, `use` and `mod`, package clauses and `#include`. Where a language allows more than one reading, it takes all of them: a file too many costs time, and one too few would hide an error. This list is only used to decide what to check or test. What is wrong always comes from a language server or compiler.
+No language server can be asked which files import another one, and a check of the whole project after each edit takes too long. `src/tools/dependents.rs` reads the source files instead and follows their imports, `use` and `mod`, package clauses and `#include`. Where a language allows more than one reading, it takes all of them: a file too many costs time, and one too few would hide an error. In Java, Kotlin and C#, files of one package use each other without an import, so they are found by the names in them. A name that was just renamed or deleted leads nowhere, so `History` takes those that are gone since the last commit from git. Without git, all files that can see the package count. This list is only used to decide what to check or test. What is wrong always comes from a language server or compiler.
 
-`src/tools/edits.rs` changes code for `rename`, `move` and `delete`:
+`src/tools/edits.rs` changes code for `rename`, `move`, `delete` and `check --fix`:
 
 1. Edits that a language server proposes may only touch files of the project that still have the content that the server saw. For `rename`, each may only replace the old name by the new one. For `move`, each may only change a path or the name of a package or module.
 2. The errors in these files and all that depend on them are recorded before and after the change.
@@ -198,22 +202,26 @@ No language server can be asked which files import another one, and a check of t
 
 `src/tools/move_file.rs` asks the server what a new path changes. Two of them do not answer that, so `#include` lines and the imports of Python (`src/tools/python_moves.rs`) are rewritten by Callwake. `src/tools/delete.rs` asks for all uses of a symbol first and only goes on if there are none. It takes the comments, decorators and header declaration of the symbol along, and lists what is unused now.
 
+`src/tools/imports.rs` corrects imports in two steps, first the missing ones and then those that nothing uses. The proposals come from the server, or from the suggestions of the Rust compiler, through `lsp/imports`. What a file contains apart from its imports has to stay the same. If there are several proposals for a name, the other files of the project decide, or nobody does.
+
+`src/tools/undo.rs` keeps what each change has replaced, next to the statistics, and puts it back if the files are still as the change has left them.
+
 `src/tools/changes.rs` reads from git what has changed, in a way that runs no program that the repository names. `src/tools/review.rs` compares the outlines before and after, and adds the uses, errors and tests.
 
-`src/tools/affected.rs` picks the test files among the dependents, and the runner from the configuration of the package. It starts the runner itself, not a script of the project, and only in trusted ones. For Java, C and C++, `src/tools/build_tests.rs` uses the build of the project: Gradle or Maven, with the wrapper that comes with it if there is one, and CMake with `ctest`.
+`src/tools/affected.rs` picks the test files among the dependents, and the runner from the configuration of the package. It starts the runner itself, not a script of the project, and only in trusted ones. For Java, Kotlin, C and C++, `src/tools/build_tests.rs` uses the build of the project: Gradle or Maven, with the wrapper that comes with it if there is one, and CMake with `ctest`. C# has `dotnet test`.
 
-`src/tools/guard.rs` answers the events of a coding agent. It remembers which files were edited since the last message of the user, checks them and their dependents when the agent wants to finish, and holds it back up to five times while there are errors. What went wrong in the check itself never holds it back. With a message of the user, `src/tools/warm.rs` starts the server for Java early, because it takes about half a minute.
+`src/tools/guard.rs` answers the events of a coding agent. It remembers which files were edited since the last message of the user, checks them and their dependents when the agent wants to finish, and holds it back up to five times while there are errors that it has caused. What went wrong in the check itself never holds it back. `src/tools/before.rs` notes the errors that were there before the first edit of a file, and answers the attempt to read a huge file with its outline, once. With a message of the user, `src/tools/warm.rs` starts the servers early, because some take about half a minute.
 
 ## MCP server
 
-`src/mcp/stdio.rs` handles newline-delimited JSON-RPC 2.0 without an MCP library. It offers nine tools and no resources or prompts. Some stand for more than one command, because every tool costs tokens in each request: `rename` without a symbol is `move`, `context` without a file is `find`, and `impact` with a depth is `callers`.
+`src/mcp/stdio.rs` handles newline-delimited JSON-RPC 2.0 without an MCP library. It offers nine tools and no resources or prompts. Some stand for more than one command, because every tool costs tokens in each request: `rename` without a symbol is `move`, `context` without a file is `find`, `impact` with a depth is `callers`, and `outline` of a directory is `map`.
 
 - `initialize` is answered without contacting the daemon, so clients start quickly.
 - Tool calls run concurrently, up to 16 at a time, and are answered as they finish. Everything else, such as `ping`, is answered at once. Only the loop writes to standard output, one complete line at a time.
 - `notifications/cancelled` stops a tool call. When the client closes the input, calls in progress get up to two minutes to finish.
 - A line that is not valid UTF-8 or JSON is answered with error `-32700`, and arguments of the wrong type with `-32602`. Neither ends the server.
 - Tool results are the same text as on the command line, not JSON, to save tokens.
-- The `tools/list` result has 2,115 characters, which is about 529 tokens at four characters per token. Tests enforce a limit of 2,120 characters. Options that are rarely needed work, but are not in the schema. Reports name them where they help.
+- The `tools/list` result has 2,110 characters, which is about 528 tokens at four characters per token. Tests enforce a limit of 2,120 characters. Options that are rarely needed work, but are not in the schema. Reports name them where they help.
 - Nothing is written to standard error, because some clients never read it and the pipe would fill up.
 
 ## Local dashboard

@@ -23,6 +23,7 @@ use crate::tools::callers::{is_import, symbols_around, uses_of, Use};
 use crate::tools::check::describe_files;
 use crate::tools::delete::Definition;
 use crate::tools::dependents::project_dir;
+use crate::tools::leftovers::{find_leftovers, Leftovers, UnusedFile, UnusedLibrary};
 use crate::tools::outline::{symbols_of_all, OutlineSymbol};
 use crate::tools::path_filter::is_production_path;
 use crate::tools::rename::{contains_word, is_word_char};
@@ -73,6 +74,10 @@ pub struct UnusedSummary {
     pub path: String,
     /// Those that are most certainly not needed come first.
     pub unused: Vec<Unused>,
+    /// Files that nothing imports, if this is about a directory.
+    pub unused_files: Vec<UnusedFile>,
+    /// Libraries that nothing names, if this is about a directory with the file that requires them.
+    pub unused_libraries: Vec<UnusedLibrary>,
     /// Number of files that were searched for definitions.
     pub files: usize,
     /// Names that too many things have to look at each.
@@ -173,13 +178,23 @@ pub async fn execute_unused(backend: &ToolBackend, path: &Path) -> Result<Unused
         let (scope, project, root) = (scope.clone(), project.clone(), root.clone());
         spawn_blocking(move || names(&scope, &project, &root))
     };
+    let leftovers = {
+        let (scope, project, root) = (scope.clone(), project.clone(), root.clone());
+        spawn_blocking(move || match scope.is_dir() {
+            true => find_leftovers(&scope, &project, &root),
+            false => Leftovers::default(),
+        })
+    };
     let mut names = names.await.map_err(std::io::Error::from)??;
+    let leftovers = leftovers.await.map_err(std::io::Error::from)?;
     let cwd = std::env::current_dir().ok();
     let mut summary = UnusedSummary {
         path: format_path_display(&scope, cwd.as_deref()),
         files: names.searched,
         frequent: names.frequent,
         named_elsewhere: names.named_elsewhere,
+        unused_files: leftovers.files,
+        unused_libraries: leftovers.libraries,
         ..UnusedSummary::default()
     };
     if names.truncated {
@@ -343,9 +358,14 @@ impl FileNames {
                 let starts = line[..at].ends_with(['"', '\'', '`', '.', '#', ':', '/', '@']);
                 let ends = line[end..].starts_with(['"', '\'', '`', '.', '(', ':', ',']);
                 // `"{total}"` is code in Rust.
-                let is_argument = language == Language::Rust
-                    && line[..at].ends_with('{')
-                    && line[end..].starts_with(['}', ':']);
+                let is_argument = match language {
+                    Language::Rust => {
+                        line[..at].ends_with('{') && line[end..].starts_with(['}', ':'])
+                    }
+                    // So is `"$total"` in Kotlin.
+                    Language::Kotlin => line[..at].ends_with('$'),
+                    _ => false,
+                };
                 if !is_code && known.contains(word) {
                     if is_argument {
                         found.places.push((word.to_string(), number));
@@ -400,10 +420,10 @@ fn is_registered(head: &str, language: Language) -> bool {
         "staticmethod",
         "SuppressWarnings",
     ];
-    let mark = if language == Language::Rust {
-        "#["
-    } else {
-        "@"
+    let mark = match language {
+        Language::Rust => "#[",
+        Language::CSharp => "[",
+        _ => "@",
     };
     let marks = head.match_indices(mark).map(|(at, _)| {
         let name = &head[at + mark.len()..];
@@ -779,7 +799,11 @@ impl<'a> Public<'a> {
             Language::TypeScript | Language::JavaScript => starts_with("export "),
             Language::Rust => starts_with("pub "),
             Language::Go => name.starts_with(char::is_uppercase),
-            Language::Java => starts_with("public ") || starts_with("protected "),
+            Language::Java | Language::CSharp => {
+                starts_with("public ") || starts_with("protected ")
+            }
+            // Everything is public that does not say otherwise.
+            Language::Kotlin => !starts_with("private ") && !starts_with("internal "),
             Language::Python | Language::C | Language::Cpp => false,
         };
         is_marked && self.is_for_others(file, language)
@@ -825,8 +849,29 @@ pub fn format_unused_text(summary: &UnusedSummary) -> String {
     let mut lines = Vec::new();
     let (tests, nobody): (Vec<_>, Vec<_>) =
         summary.unused.iter().partition(|unused| unused.only_tests);
-    if summary.unused.is_empty() {
+    let (files, libraries) = (&summary.unused_files, &summary.unused_libraries);
+    if summary.unused.is_empty() && files.is_empty() && libraries.is_empty() {
         lines.push(format!("{}: found nothing that is unused.", summary.path));
+    }
+    if !files.is_empty() {
+        lines.push("Nothing imports these files:".to_string());
+        let file = |file: &UnusedFile| {
+            let noun = if file.lines == 1 { "line" } else { "lines" };
+            format!("  {} ({} {noun})", file.path, file.lines)
+        };
+        lines.extend(files.iter().take(MAX_LISTED).map(file));
+    }
+    if !libraries.is_empty() {
+        lines.push("Nothing names these libraries:".to_string());
+        let library = |library: &UnusedLibrary| {
+            format!("  {}:{}  {}", library.manifest, library.line, library.name)
+        };
+        lines.extend(libraries.iter().take(MAX_LISTED).map(library));
+    }
+    for count in [files.len(), libraries.len()] {
+        if count > MAX_LISTED {
+            lines.push(format!("...and {} more", count - MAX_LISTED));
+        }
     }
     let mut left = MAX_LISTED;
     for (title, found) in [

@@ -1,6 +1,6 @@
 //! A single language server session and how it is started.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::Deref;
@@ -20,14 +20,15 @@ use crate::daemon::root::{
     cargo_workspace_root, resolve_workspace_root, GitHeadWatcher, Language, WorkspaceKey,
 };
 use crate::daemon::sync::{
-    changed_files, is_relevant, is_tsserver_config, DocumentSyncState, FileChangeType, SyncAction,
-    WatchedFileEvent, WorkspaceWatcher,
+    changed_files, is_relevant, is_tsserver_config, DocumentSyncState, FileChangeType, PendingSync,
+    SyncAction, WatchedFileEvent, WorkspaceWatcher,
 };
 use crate::environment::ClientEnv;
 use crate::error::{DaemonError, Result};
 use crate::ipc::IpcRequest;
 use crate::lsp::client::{ClientUse, LspClient};
-use crate::lsp::readiness::QueryScope;
+use crate::lsp::csharp::{self, Effect};
+use crate::lsp::readiness::{QueryScope, ReadinessSignal};
 use crate::lsp::uri::path_to_uri;
 
 /// Changed files compared with what the server knows before giving up on it.
@@ -37,6 +38,10 @@ const MAX_COMPARED_FILES: usize = 64;
 /// watchers. Until then, it answers for the old one, and it gives no sign of having noticed. This
 /// is twice the time for which it puts off the reload itself.
 const CONFIG_RELOAD_DELAY: Duration = Duration::from_millis(500);
+
+/// Time for a C# server to read the files again that it was told have changed. It collects them for
+/// 200 ms first.
+const DISK_READ_DELAY: Duration = Duration::from_secs(2);
 
 /// How long it is remembered which tools a client uses. Until then, one that was installed or
 /// removed in the meantime makes no difference.
@@ -178,7 +183,7 @@ impl WorkspaceSession {
         &self,
         documents: &mut DocumentSyncState,
     ) -> Result<()> {
-        let events: Vec<WatchedFileEvent> = self
+        let mut events: Vec<WatchedFileEvent> = self
             .watcher
             .iter()
             .flat_map(WorkspaceWatcher::drain_pending)
@@ -200,21 +205,47 @@ impl WorkspaceSession {
         let is_edit = events
             .iter()
             .any(|event| is_relevant(&event.path, language) && !documents.is_synced(&event.path));
-        if self.client.capabilities().tsserver_requests {
+        let reads_late = language == Language::CSharp;
+        if reads_late {
+            self.announce_projects(&mut events)?;
+        }
+        if reads_late || self.client.capabilities().tsserver_requests {
             for event in &events {
                 // It reliably notices on its own when a file is gone.
                 if event.change_type != FileChangeType::Deleted
                     && is_relevant(&event.path, language)
+                    && Language::from_path(&event.path).is_ok()
                 {
                     documents.note_unread(event.path.clone());
                 }
             }
         }
+        let has_import = self.client.progress().signal() == ReadinessSignal::WorkspaceImport;
+        let is_any = |matches: fn(&WatchedFileEvent, bool) -> bool| {
+            let mut relevant = events
+                .iter()
+                .filter(|event| is_relevant(&event.path, language));
+            has_import
+                && relevant.any(|event| matches(event, Language::from_path(&event.path).is_ok()))
+        };
+        let is_build_changed = is_any(|_, is_source| !is_source);
+        let is_source_deleted =
+            is_any(|event, is_source| is_source && event.change_type == FileChangeType::Deleted);
         let changes: Vec<_> = events
             .into_iter()
             .map(|event| (event.uri, event.change_type))
             .collect();
         self.client.did_change_watched_files(&changes).await?;
+        if is_build_changed {
+            self.client.expect_project_reload();
+        }
+        if is_source_deleted {
+            // `kotlin-lsp` repeats what it found in other files before, until any of them is
+            // opened or edited.
+            for (path, _) in documents.other_documents(Path::new("")) {
+                self.close_document(documents, &path).await?;
+            }
+        }
         if is_edit {
             documents.note_edit();
         } else {
@@ -223,14 +254,52 @@ impl WorkspaceSession {
         Ok(())
     }
 
-    /// Makes `tsserver` read changed files again that are not open.
+    /// Adds the projects to `events` that a C# server has to load again because of the others.
+    fn announce_projects(&self, events: &mut Vec<WatchedFileEvent>) -> Result<()> {
+        if self.client.progress().signal() != ReadinessSignal::ProjectsLoaded {
+            return Ok(());
+        }
+        let mut projects = BTreeSet::new();
+        for event in &*events {
+            match csharp::effect_of(
+                &event.path,
+                event.change_type,
+                self.client.diagnostics_root(),
+            ) {
+                Effect::None => {}
+                Effect::Reload(project) => {
+                    projects.insert(project);
+                }
+                Effect::Restart => self.config_outdated.store(true, Ordering::SeqCst),
+            }
+        }
+        if projects.is_empty() {
+            return Ok(());
+        }
+        events.retain(|event| !projects.contains(&event.path));
+        for path in projects {
+            events.push(WatchedFileEvent {
+                uri: path_to_uri(&path)?,
+                path,
+                change_type: FileChangeType::Changed,
+            });
+        }
+        self.client.expect_project_reload();
+        Ok(())
+    }
+
+    /// Makes sure that the server knows the content of changed files that are not open, if it does
+    /// not read them before it answers the next request.
     ///
-    /// Its own file watchers are no substitute. On macOS, they ignore a change that leaves the time
+    /// The file watchers of `tsserver` are no substitute. On macOS, they ignore a change that leaves the time
     /// of modification as it was, and everywhere they may be later than the next request.
     pub(super) async fn reload_unread_files(
         &self,
         documents: &mut DocumentSyncState,
     ) -> Result<()> {
+        if self.client.language() == Language::CSharp {
+            return self.open_unread_files(documents).await;
+        }
         // It answers nothing until it has loaded the project, which may take longer than a request
         // may. Until then, the files stay unread, so that no check is complete.
         for path in documents.unread_files() {
@@ -243,13 +312,60 @@ impl WorkspaceSession {
         Ok(())
     }
 
-    /// Returns true if `tsserver` may work with an old configuration for as long as it runs.
+    /// Opens changed files, because the content of an open document counts at once.
+    async fn open_unread_files(&self, documents: &mut DocumentSyncState) -> Result<()> {
+        let told_at = self.client.told_at();
+        let has_read_all = told_at.is_none_or(|at| at.elapsed() >= DISK_READ_DELAY);
+        for path in documents.unread_files() {
+            if !has_read_all {
+                let pending = documents.diff_file(&path, Language::from_path(&path)?);
+                if let Ok(pending) = &pending {
+                    // The rest stays unread for now, so that no check is complete. Closing another
+                    // one would make the server go back to what it has read from the disk.
+                    if !documents.excess_documents(pending).is_empty() {
+                        break;
+                    }
+                    self.open_document(documents, pending).await?;
+                }
+            }
+            documents.note_read(&path);
+        }
+        Ok(())
+    }
+
+    /// Sends the document if it is not open yet.
+    async fn open_document(
+        &self,
+        documents: &mut DocumentSyncState,
+        pending: &PendingSync,
+    ) -> Result<()> {
+        if let SyncAction::Open {
+            uri,
+            language_id,
+            version,
+            text,
+        } = &pending.action
+        {
+            let push_baseline = self.client.lock_diagnostics()?.revision();
+            self.client
+                .did_open(uri, language_id, *version, text)
+                .await?;
+            documents.commit(pending, push_baseline);
+        }
+        Ok(())
+    }
+
+    /// Returns true if the server may work with an old configuration for as long as it runs. For C#,
+    /// see [`Effect::Restart`].
     ///
-    /// It reads a file that `tsconfig.json` extends before it starts to watch it, and caches what
+    /// `tsserver` reads a file that `tsconfig.json` extends before it starts to watch it, and caches what
     /// it read even if projects are loaded again. If both files are written at the same time, it
     /// may keep an unfinished version, and says nothing about options that are missing or wrong.
     pub(super) fn is_config_outdated(&self) -> bool {
         let language = self.client.language();
+        if language == Language::CSharp {
+            return self.config_outdated.load(Ordering::SeqCst);
+        }
         if !matches!(language, Language::TypeScript | Language::JavaScript) {
             return false;
         }

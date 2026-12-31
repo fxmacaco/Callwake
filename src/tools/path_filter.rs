@@ -32,7 +32,8 @@ pub fn is_production_path(path: &str) -> bool {
 
 fn is_secondary_dir(dir: &str) -> bool {
     SECONDARY_DIRS.contains(&dir)
-        || ["-test", "_test", "-tests", "_tests"]
+        // The last ones are common for projects in C#, such as `Shop.Tests`.
+        || ["-test", "_test", "-tests", "_tests", ".test", ".tests", "unittests", "integrationtests"]
             .iter()
             .any(|suffix| dir.ends_with(suffix))
 }
@@ -198,6 +199,8 @@ mod tests {
             assert!(is_production_path(path), "{path}");
         }
         for path in [
+            "Shop.Tests/CartTests.cs",
+            "src/Shop.UnitTests/Cart.cs",
             "docs/conf.py",
             "docs_src/body/tutorial001.py",
             "tests/test_routing.py",

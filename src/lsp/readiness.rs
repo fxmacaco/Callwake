@@ -15,10 +15,17 @@ use tokio::time::timeout;
 
 use crate::error::{CallwakeError, Result};
 use crate::lsp::client::LspClient;
+use crate::lsp::csharp;
 
 /// Notification of `rust-analyzer` telling whether it has work left, sent to clients that
 /// ask for it with [`SERVER_STATUS_CAPABILITY`].
 pub const SERVER_STATUS_METHOD: &str = "experimental/serverStatus";
+
+/// Notification of the C# server of Microsoft after it has loaded all projects.
+pub const PROJECTS_LOADED_METHOD: &str = "workspace/projectInitializationComplete";
+
+/// Notification of `kotlin-lsp` about loading the project with its build.
+pub const WORKSPACE_IMPORT_METHOD: &str = "intellij/workspaceImportState";
 
 /// Experimental client capability enabling [`SERVER_STATUS_METHOD`].
 pub const SERVER_STATUS_CAPABILITY: &str = "serverStatusNotification";
@@ -29,6 +36,16 @@ const MISSING_SIGNAL_LIMIT: Duration = Duration::from_secs(60);
 
 /// The same for a server that may have to download everything a project needs first.
 const MISSING_IMPORT_LIMIT: Duration = Duration::from_secs(15 * 60);
+
+/// How long to wait for the end of loading a project again.
+const MISSING_RELOAD_LIMIT: Duration = Duration::from_secs(30);
+
+/// Without one, `kotlin-lsp` only looks at the syntax of files, and does not say so.
+const NO_BUILD: &str =
+    "there is no Gradle or Maven build, so the language server knows nothing about the project";
+
+/// How long `kotlin-lsp` may take to begin loading the project again after its build was changed.
+const IMPORT_BEGIN_LIMIT: Duration = Duration::from_secs(3);
 
 /// How long a progress token announced by `window/workDoneProgress/create` counts as running
 /// before its `begin` arrives.
@@ -75,6 +92,11 @@ pub enum ReadinessSignal {
     /// `ServiceReady`. It reports progress for everything it does,
     /// also for single requests.
     ServiceReady,
+    /// The C# server of Microsoft: [`PROJECTS_LOADED_METHOD`].
+    ProjectsLoaded,
+    /// `kotlin-lsp`: [`WORKSPACE_IMPORT_METHOD`]. It takes a second until it reports progress, and
+    /// finds no errors in anything until the end of that.
+    WorkspaceImport,
     /// `clangd`: none for single files, because it takes each on its own and reports on every
     /// version of it. Progress tells when it knows where symbols are used.
     EveryVersion,
@@ -92,7 +114,9 @@ impl ReadinessSignal {
             Some("vtsls" | "typescript-language-server") => Self::ProjectLoad,
             Some("tsc") => Self::OnDemand,
             Some("jdtls") => Self::ServiceReady,
+            Some("roslyn-language-server") => Self::ProjectsLoaded,
             Some("clangd") => Self::EveryVersion,
+            Some("kotlin-lsp") => Self::WorkspaceImport,
             _ => Self::ProgressOnly,
         }
     }
@@ -124,6 +148,11 @@ pub struct ProgressTracker {
     settled_at: Option<Instant>,
     generation: u64,
     config_problem: ConfigProblem,
+    /// See [`ReadinessSignal::WorkspaceImport`].
+    import_problem: Option<String>,
+    import_token: Option<String>,
+    /// When the server was last told about something that makes it load a project again.
+    reload_asked_at: Option<Instant>,
 }
 
 /// Complaint of Pyright about its configuration, which it then ignores in part or as a whole.
@@ -186,7 +215,7 @@ impl ProgressTracker {
             return !quiescent;
         }
         let limit = match self.signal {
-            ReadinessSignal::ServiceReady => MISSING_IMPORT_LIMIT,
+            ReadinessSignal::ServiceReady | ReadinessSignal::ProjectsLoaded => MISSING_IMPORT_LIMIT,
             _ => MISSING_SIGNAL_LIMIT,
         };
         let missing_signal =
@@ -196,6 +225,19 @@ impl ProgressTracker {
             ReadinessSignal::SourceScan => scope == QueryScope::Project && missing_signal,
             ReadinessSignal::ServerStatus | ReadinessSignal::ProjectLoad => {
                 missing_signal || self.has_running_work()
+            }
+            ReadinessSignal::ProjectsLoaded => {
+                let asked_at = self.reload_asked_at;
+                missing_signal
+                    || self.has_running_work()
+                    || asked_at.is_some_and(|at| at.elapsed() < MISSING_RELOAD_LIMIT)
+            }
+            ReadinessSignal::WorkspaceImport => {
+                let asked_at = self.reload_asked_at;
+                // Reading files again is waited for by `LspClient::settle_kotlin`, which causes it.
+                missing_signal
+                    || self.import_token.is_some()
+                    || asked_at.is_some_and(|at| at.elapsed() < IMPORT_BEGIN_LIMIT)
             }
             ReadinessSignal::ServiceReady => missing_signal,
             ReadinessSignal::OnDemand => false,
@@ -258,6 +300,11 @@ impl ProgressTracker {
         self.config_problem.message.as_deref()
     }
 
+    /// Returns why the server knows nothing about the project, or not enough.
+    pub fn import_problem(&self) -> Option<&str> {
+        self.import_problem.as_deref()
+    }
+
     /// Records the end of the `initialize` handshake.
     ///
     /// `answers_pulls` tells that the server computes diagnostics on request. No TypeScript
@@ -290,6 +337,19 @@ impl ProgressTracker {
             }
             return;
         }
+        if self.signal == ReadinessSignal::WorkspaceImport {
+            let has_begun = kind == "begin" && title == "Importing";
+            if has_begun {
+                self.import_token = Some(token.clone());
+                self.generation += 1;
+            } else if kind == "end" && self.import_token.as_ref() == Some(&token) {
+                self.import_token = None;
+            }
+            if self.reload_asked_at.is_some() {
+                // It begins after the changed files were read.
+                self.reload_asked_at = (!has_begun).then(Instant::now);
+            }
+        }
         match kind {
             "begin" | "report" => {
                 self.seen_progress = true;
@@ -302,7 +362,8 @@ impl ProgressTracker {
                 self.announced_tokens.remove(&token);
                 if self.active_tokens.remove(&token) {
                     self.note_loading_progress();
-                    if self.active_tokens.is_empty() {
+                    let is_import = self.signal == ReadinessSignal::WorkspaceImport;
+                    if self.active_tokens.is_empty() && !is_import {
                         self.settle();
                         if self.signal == ReadinessSignal::ProjectLoad {
                             self.loaded_once = true;
@@ -330,9 +391,21 @@ impl ProgressTracker {
         }
     }
 
-    /// Looks for the end of the source file scan in a `window/logMessage` text. Returns true
-    /// if the message was about it.
+    /// See [`crate::lsp::client::LspClient::expect_project_reload`].
+    pub fn expect_reload(&mut self) {
+        let signal = self.signal;
+        if signal == ReadinessSignal::ProjectsLoaded || signal == ReadinessSignal::WorkspaceImport {
+            self.reload_asked_at = Some(Instant::now());
+            self.generation += 1;
+        }
+    }
+
+    /// Looks for the end of the source file scan, or of loading a project again, in a
+    /// `window/logMessage` text. Returns true if the message was about it.
     pub fn on_log_message(&mut self, is_error: bool, message: &str) -> bool {
+        if self.signal == ReadinessSignal::ProjectsLoaded {
+            return self.on_reload_message(message);
+        }
         if self.signal != ReadinessSignal::SourceScan {
             return false;
         }
@@ -342,6 +415,20 @@ impl ProgressTracker {
         }
         self.config_problem.is_settled = true;
         self.loaded_once = true;
+        self.generation += 1;
+        self.settle();
+        true
+    }
+
+    fn on_reload_message(&mut self, message: &str) -> bool {
+        let Some(time) = csharp::reload_time(message) else {
+            return false;
+        };
+        // If it had begun before, the server loads the project once more.
+        let covers = |asked_at: Instant| asked_at.elapsed() > time;
+        if self.reload_asked_at.is_none_or(covers) {
+            self.reload_asked_at = None;
+        }
         self.generation += 1;
         self.settle();
         true
@@ -368,6 +455,37 @@ impl ProgressTracker {
         }
     }
 
+    /// Processes a [`WORKSPACE_IMPORT_METHOD`] notification payload.
+    pub fn on_workspace_import(&mut self, params: &Value) {
+        let folders = params["folders"].as_array().map_or(&[][..], Vec::as_slice);
+        if self.signal != ReadinessSignal::WorkspaceImport || params["phase"] != "FINISHED" {
+            return;
+        }
+        self.import_token = None;
+        let failed = folders.iter().find(|folder| folder["status"] != "SUCCESS");
+        self.import_problem = failed.map(|folder| {
+            let has_none = folder["message"] == "noBuildSystemFound";
+            let problem = if has_none {
+                NO_BUILD
+            } else {
+                "the Gradle or Maven build could not be loaded without errors"
+            };
+            problem.to_string()
+        });
+        self.loaded_once = true;
+        self.generation += 1;
+        self.settle();
+    }
+
+    /// Processes a [`PROJECTS_LOADED_METHOD`] notification.
+    pub fn on_projects_loaded(&mut self) {
+        if self.signal == ReadinessSignal::ProjectsLoaded {
+            self.loaded_once = true;
+            self.generation += 1;
+            self.settle();
+        }
+    }
+
     /// Records a `textDocument/publishDiagnostics` notification.
     pub fn on_diagnostics_published(&mut self) {
         // `tsserver` only analyzes files once it has loaded their project.
@@ -386,7 +504,7 @@ impl ProgressTracker {
 
     fn note_loading_progress(&mut self) {
         // Next to an explicit status, progress only tells what the server is busy with.
-        if self.quiescent.is_none() {
+        if self.quiescent.is_none() && self.signal != ReadinessSignal::WorkspaceImport {
             self.generation += 1;
         }
     }
@@ -480,9 +598,18 @@ impl LspClient {
                 });
             }
 
-            if self.progress().signal() == ReadinessSignal::ServiceReady {
-                let left = deadline.saturating_duration_since(Instant::now());
-                is_built = self.build_java(left).await?;
+            match self.progress().signal() {
+                ReadinessSignal::ServiceReady => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    is_built = self.build_java(left).await?;
+                }
+                ReadinessSignal::WorkspaceImport => {
+                    is_built = self.settle_kotlin(deadline).await?;
+                }
+                _ => {}
+            }
+            if scope == QueryScope::Project && self.progress().import_problem() == Some(NO_BUILD) {
+                return Err(CallwakeError::Config(NO_BUILD.to_string()));
             }
             let generation = self.progress().generation();
             let answer = ask().await;
@@ -625,6 +752,73 @@ mod tests {
         assert_eq!(loading(&tracker), [false, false]);
         tracker.on_progress("search".to_string(), "begin", "Searching");
         assert_eq!(loading(&tracker), [false, false]);
+    }
+
+    #[test]
+    fn csharp_is_loaded_once_all_projects_are() {
+        let mut tracker = tracker("roslyn-language-server");
+        assert_eq!(loading(&tracker), [true, true]);
+        tracker.on_progress("restore".to_string(), "begin", "Restoring");
+        tracker.on_progress("restore".to_string(), "end", "");
+        assert_eq!(loading(&tracker), [true, true]);
+        tracker.on_projects_loaded();
+        assert_eq!(loading(&tracker), [false, false]);
+    }
+
+    #[test]
+    fn csharp_loads_a_project_again_after_it_was_asked() {
+        let mut tracker = tracker("roslyn-language-server");
+        tracker.on_projects_loaded();
+        let done = |millis: u32| {
+            format!("[LanguageServerProjectSystem] Completed (re)load of 1 project(s) in 00:00:00.{millis:03}")
+        };
+        tracker.expect_reload();
+        assert_eq!(loading(&tracker), [true, true]);
+        std::thread::sleep(Duration::from_millis(20));
+        // This one had begun before, so it may not know the change.
+        assert!(tracker.on_log_message(false, &done(900)));
+        assert_eq!(loading(&tracker), [true, true]);
+        assert!(!tracker.on_log_message(false, "Loading Shop.csproj"));
+        assert!(tracker.on_log_message(false, &done(1)));
+        assert_eq!(loading(&tracker), [false, false]);
+    }
+
+    #[test]
+    fn kotlin_is_loaded_once_its_build_is() {
+        let mut tracker = tracker("kotlin-lsp");
+        assert_eq!(loading(&tracker), [true, true]);
+        let state = |phase: &str, folder: Value| json!({ "phase": phase, "folders": [folder] });
+        tracker.on_progress("a".to_string(), "begin", "Importing");
+        tracker.on_workspace_import(&state("STARTED", json!({})));
+        tracker.on_progress("a".to_string(), "end", "");
+        assert_eq!(loading(&tracker), [true, true]);
+        tracker.on_workspace_import(&state("FINISHED", json!({ "status": "SUCCESS" })));
+        assert_eq!(loading(&tracker), [false, false]);
+        assert_eq!(tracker.import_problem(), None);
+
+        tracker.expect_reload();
+        assert_eq!(loading(&tracker), [true, true]);
+        let generation = tracker.generation();
+        tracker.on_progress("b".to_string(), "begin", "Indexing");
+        tracker.on_progress("b".to_string(), "end", "");
+        assert_eq!(loading(&tracker), [true, true]);
+        assert_eq!(tracker.generation(), generation);
+        tracker.on_progress("c".to_string(), "begin", "Importing");
+        assert_ne!(tracker.generation(), generation);
+        tracker.on_progress("c".to_string(), "end", "");
+        let failed = json!({ "status": "FAILED", "message": "Gradle sync failed" });
+        tracker.on_workspace_import(&state("FINISHED", failed));
+        assert_eq!(loading(&tracker), [false, false]);
+        assert!(tracker
+            .import_problem()
+            .unwrap()
+            .contains("could not be loaded"));
+        let blocked = json!({ "status": "BLOCKED", "message": "noBuildSystemFound" });
+        tracker.on_workspace_import(&state("FINISHED", blocked));
+        assert!(tracker
+            .import_problem()
+            .unwrap()
+            .contains("there is no Gradle"));
     }
 
     #[test]

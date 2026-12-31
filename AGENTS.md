@@ -2,14 +2,14 @@
 
 Instructions for coding agents and contributors working **on** this repository. To learn how to **use** Callwake in another project, read [skills/callwake/SKILL.md](skills/callwake/SKILL.md).
 
-Callwake is one Rust binary that keeps language servers running between calls. It contains a CLI, a background daemon, an MCP stdio server with nine tools (`check`, `impact`, `context`, `outline`, `rename`, `delete`, `tests`, `review`, `unused`) for its twelve commands and a local dashboard. [ARCHITECTURE.md](ARCHITECTURE.md) explains how they work together.
+Callwake is one Rust binary that keeps language servers running between calls. It contains a CLI, a background daemon, an MCP stdio server with nine tools (`check`, `impact`, `context`, `outline`, `rename`, `delete`, `tests`, `review`, `unused`) for its fourteen commands and a local dashboard. [ARCHITECTURE.md](ARCHITECTURE.md) explains how they work together.
 
 ## Repo map
 
 | Path | Contents |
 | --- | --- |
 | `src/main.rs`, `src/cli.rs` | Entry point, command line, `doctor`, exit codes |
-| `src/tools/` | The twelve commands that are tools, and `hook`: path confinement, requests, text and JSON output. `dependents.rs` finds files by their imports, `edits.rs` changes code and takes it back, `changes.rs` asks git what has changed, and `guard.rs` decides whether an agent may finish |
+| `src/tools/` | The fourteen commands that are tools, and `hook`: path confinement, requests, text and JSON output. `dependents.rs` finds files by their imports, `edits.rs` changes code and takes it back, `undo.rs` does so later, `changes.rs` asks git what has changed, `guard.rs` decides whether an agent may finish, and `before.rs` answers before it reads or edits |
 | `src/mcp/stdio.rs` | MCP JSON-RPC loop and tool schema |
 | `src/daemon/client.rs` | Connects to the daemon and starts it on demand |
 | `src/daemon/server/` | The daemon: lifecycle, connections, RPC handlers, session pool, checks of Rust (`compile.rs`) |
@@ -42,6 +42,7 @@ cargo test --all-targets
 cargo test --lib fuzzy                       # one module
 cargo test --test phase2_sessions_and_ipc    # one suite
 node scripts/truth-harness.mjs               # compares check and hook with cargo, tsc and pyright
+node scripts/truth-harness.mjs --only csharp,kotlin   # with dotnet and Gradle, if their servers are on the PATH
 cargo deny check                             # needs: cargo install cargo-deny --locked
 cargo audit --deny warnings                  # needs: cargo install cargo-audit --locked
 cargo package --list --allow-dirty           # files that go into the crate

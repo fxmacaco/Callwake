@@ -16,6 +16,8 @@ pub enum Language {
     Rust,
     Go,
     Java,
+    Kotlin,
+    CSharp,
     C,
     Cpp,
 }
@@ -28,6 +30,15 @@ const JAVA_MANIFESTS: &[&str] = &[
     "build.gradle.kts",
     "pom.xml",
     ".classpath",
+];
+
+/// Those of Kotlin on the JVM, which the same tools build.
+const KOTLIN_MANIFESTS: &[&str] = &[
+    "settings.gradle",
+    "settings.gradle.kts",
+    "build.gradle",
+    "build.gradle.kts",
+    "pom.xml",
 ];
 
 impl Language {
@@ -46,6 +57,9 @@ impl Language {
             "rs" => Ok(Self::Rust),
             "go" => Ok(Self::Go),
             "java" => Ok(Self::Java),
+            // Scripts such as `build.gradle.kts` belong to the build.
+            "kt" => Ok(Self::Kotlin),
+            "cs" => Ok(Self::CSharp),
             "c" => Ok(Self::C),
             // Headers may belong to either, and C++ understands nearly all of C.
             "h" | "hh" | "hpp" | "hxx" | "cc" | "cpp" | "cxx" | "inl" | "ipp" => Ok(Self::Cpp),
@@ -53,11 +67,6 @@ impl Language {
                 path.display().to_string(),
             )),
         }
-    }
-
-    /// Returns true if `dir` contains what describes a build of this language.
-    pub(crate) fn has_manifest(self, dir: &Path) -> bool {
-        find_nearest_manifest(dir, self).is_some_and(|found| found == dir)
     }
 
     /// Returns the LSP `languageId` sent in `textDocument/didOpen`.
@@ -79,6 +88,8 @@ impl Language {
             Self::Rust => "rust",
             Self::Go => "go",
             Self::Java => "java",
+            Self::Kotlin => "kotlin",
+            Self::CSharp => "csharp",
             Self::C => "c",
             Self::Cpp => "cpp",
         }
@@ -92,6 +103,8 @@ impl Language {
             Self::Rust => "rust",
             Self::Go => "go",
             Self::Java => "java",
+            Self::Kotlin => "kotlin",
+            Self::CSharp => "csharp",
             Self::C | Self::Cpp => "cpp",
         }
     }
@@ -105,6 +118,8 @@ impl Language {
             Self::Rust => "rust",
             Self::Go => "go",
             Self::Java => "java",
+            Self::Kotlin => "kotlin",
+            Self::CSharp => "c#",
             Self::C => "c",
             Self::Cpp => "c++",
         }
@@ -122,7 +137,8 @@ impl Language {
         }
     }
 
-    /// Returns the primary and fallback manifest filenames for this language.
+    /// Returns the primary and fallback manifest filenames for this language. A `*` stands for any
+    /// name with this end.
     pub fn manifests(self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
             Self::TypeScript | Self::JavaScript => {
@@ -132,6 +148,8 @@ impl Language {
             Self::Rust => (&["Cargo.toml"], &[]),
             Self::Go => (&["go.mod"], &[]),
             Self::Java => (JAVA_MANIFESTS, &[]),
+            Self::Kotlin => (KOTLIN_MANIFESTS, &[]),
+            Self::CSharp => (&["*.sln", "*.slnx"], &["*.csproj"]),
             Self::C | Self::Cpp => (
                 &["compile_commands.json", "compile_flags.txt", ".clangd"],
                 &["CMakeLists.txt", "Makefile", "meson.build"],
@@ -157,6 +175,8 @@ pub fn is_source_in_output(path: &Path) -> bool {
             | Language::Go
             | Language::Python
             | Language::Java
+            | Language::Kotlin
+            | Language::CSharp
             | Language::C
             | Language::Cpp,
         ) => true,
@@ -275,7 +295,7 @@ pub fn find_nearest_manifest(start_dir: &Path, language: Language) -> Option<Pat
     let mut fallback_hit: Option<PathBuf> = None;
 
     for ancestor in start_dir.ancestors() {
-        let has_file = |name: &&str| is_file_on_disk(&ancestor.join(name));
+        let has_file = |name: &&str| has_manifest(ancestor, name);
         if primary.iter().any(has_file) {
             return Some(ancestor.to_path_buf());
         }
@@ -465,22 +485,43 @@ const PRIMARY_MANIFESTS: &[&str] = &[
     "build.gradle",
     "build.gradle.kts",
     "pom.xml",
+    "*.sln",
+    "*.slnx",
+    "*.csproj",
     "compile_commands.json",
     "compile_flags.txt",
     "CMakeLists.txt",
 ];
 
+/// Returns true if `dir` contains a file with the `name`, see [`Language::manifests`].
+fn has_manifest(dir: &Path, name: &str) -> bool {
+    find_manifest(dir, name).is_some()
+}
+
+/// Returns the file with the `name` in `dir`, see [`Language::manifests`].
+pub(crate) fn find_manifest(dir: &Path, name: &str) -> Option<PathBuf> {
+    let Some(end) = name.strip_prefix('*') else {
+        return Some(dir.join(name)).filter(|file| is_file_on_disk(file));
+    };
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut names = entries.map(|entry| entry.file_name());
+    names.find_map(|name| {
+        let is_wanted = name.to_str().is_some_and(|name| name.ends_with(end));
+        Some(dir.join(name)).filter(|file| is_wanted && is_file_on_disk(file))
+    })
+}
+
 /// Returns true if `dir` contains the manifest of a project in any language.
 pub fn has_any_manifest(dir: &Path) -> bool {
     let mut names = PRIMARY_MANIFESTS.iter().chain(&["package.json"]);
-    names.any(|name| is_file_on_disk(&dir.join(name)))
+    names.any(|name| has_manifest(dir, name))
 }
 
 fn find_nearest_any_manifest(start_dir: &Path) -> Option<PathBuf> {
     let mut fallback_hit: Option<PathBuf> = None;
 
     for ancestor in start_dir.ancestors() {
-        let has_file = |name: &str| is_file_on_disk(&ancestor.join(name));
+        let has_file = |name: &str| has_manifest(ancestor, name);
         if PRIMARY_MANIFESTS.iter().copied().any(has_file) {
             return Some(ancestor.to_path_buf());
         }
@@ -959,6 +1000,30 @@ pub(crate) mod tests {
         fs::write(tmp.path().join("f.py"), "").unwrap();
         let python = resolve_workspace(&tmp.path().join("f.py")).unwrap();
         assert_ne!(python.language, keys[0].language);
+    }
+
+    #[test]
+    fn projects_of_csharp_and_kotlin_are_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let app = root.join("app");
+        fs::create_dir_all(app.join("src")).unwrap();
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(app.join("App.csproj"), "").unwrap();
+        let of = |language| find_nearest_manifest(&app.join("src"), language);
+        assert!(has_any_manifest(&app) && !has_any_manifest(&root));
+        assert_eq!(of(Language::CSharp), Some(app.clone()));
+        // One project may need another of the same solution.
+        fs::write(root.join("Shop.slnx"), "").unwrap();
+        assert_eq!(of(Language::CSharp), Some(root.clone()));
+
+        assert_eq!(of(Language::Kotlin), None);
+        fs::write(app.join("build.gradle.kts"), "").unwrap();
+        assert_eq!(of(Language::Kotlin), Some(app.clone()));
+        let language = |name: &str| Language::from_path(Path::new(name)).ok();
+        assert_eq!(language("a/B.cs"), Some(Language::CSharp));
+        assert_eq!(language("a/B.kt"), Some(Language::Kotlin));
+        assert_eq!(language("build.gradle.kts"), None);
     }
 
     #[test]

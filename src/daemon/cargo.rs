@@ -176,6 +176,8 @@ struct RustcCode {
 
 #[derive(Debug, Deserialize)]
 struct RustcSpan {
+    /// What the compiler would write there.
+    suggested_replacement: Option<String>,
     file_name: String,
     line_start: u32,
     line_end: u32,
@@ -267,11 +269,50 @@ impl RustcSpan {
     }
 }
 
+/// What the compiler suggests to do about an import.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportFix {
+    pub uri: String,
+    pub is_missing: bool,
+    /// Ways to do it, each with all places that have to change and their new text.
+    pub options: Vec<Vec<(Range, String)>>,
+}
+
+impl RustcMessage {
+    /// Returns what helps against a missing or an unused import. If one is missing, there can be
+    /// several with the same name.
+    fn import_options(&self) -> Option<(bool, Vec<Vec<&RustcSpan>>)> {
+        let is_unused = self
+            .code
+            .as_ref()
+            .is_some_and(|code| code.code == "unused_imports");
+        for child in &self.children {
+            let texts = child.spans.iter().map(|span| {
+                let text = span.suggested_replacement.as_deref()?;
+                span.expansion.is_none().then_some(text.trim())
+            });
+            let texts: Option<Vec<&str>> = texts.collect();
+            let Some(texts) = texts.filter(|texts| !texts.is_empty()) else {
+                continue;
+            };
+            if is_unused && texts.iter().all(|text| text.is_empty()) {
+                return Some((false, vec![child.spans.iter().collect()]));
+            }
+            let is_import = |text: &&str| text.starts_with("use ") && text.ends_with(';');
+            if !is_unused && self.is_error() && texts.iter().all(is_import) {
+                return Some((true, child.spans.iter().map(|span| vec![span]).collect()));
+            }
+        }
+        None
+    }
+}
+
 /// Everything known after one run.
 pub struct CargoReport {
     pub started_at: Instant,
     /// Diagnostics by file.
     pub store: DiagnosticsStore,
+    pub import_fixes: Vec<ImportFix>,
     /// Whether the compiler got to the end and everything it said is in `store`. Errors with a
     /// location do not make it incomplete.
     pub verdict: Verdict,
@@ -414,6 +455,7 @@ impl CargoReport {
         let mut finished = None;
         let mut by_uri: HashMap<String, Vec<DiagnosticItem>> = HashMap::new();
         let mut uris = SourceUris::default();
+        let mut import_fixes: Vec<ImportFix> = Vec::new();
 
         for message in output.messages {
             match message {
@@ -429,7 +471,11 @@ impl CargoReport {
                     if message.is_crash() {
                         crash.get_or_insert_with(|| message.message.clone());
                     }
-                    match uris.locate(&message, target.working_dir(&root, package)) {
+                    let dir = target.working_dir(&root, package);
+                    // The library and its tests are compiled one by one from the same files.
+                    let fix = uris.import_fix(&message, dir);
+                    import_fixes.extend(fix.filter(|fix| !import_fixes.contains(fix)));
+                    match uris.locate(&message, dir) {
                         Some(item) => by_uri.entry(item.uri.clone()).or_default().push(item),
                         None if message.is_error() && !message.sums_up() => {
                             unlocated.get_or_insert(message.message);
@@ -495,6 +541,7 @@ impl CargoReport {
         Ok(Self {
             started_at,
             store,
+            import_fixes,
             verdict,
             sources,
             manifests,
@@ -633,6 +680,27 @@ impl SourceUris {
             code: message.code.as_ref().map(|code| code.code.clone()),
             source: Some("rustc".to_string()),
             message: message.text(primary),
+        })
+    }
+
+    fn import_fix(&mut self, message: &RustcMessage, dir: &Path) -> Option<ImportFix> {
+        let (is_missing, options) = message.import_options()?;
+        let file = &options.first()?.first()?.file_name;
+        let mut spans = options.iter().flatten();
+        if !spans.all(|span| span.file_name == *file) {
+            return None;
+        }
+        let edit = |span: &&RustcSpan| {
+            let text = span.suggested_replacement.clone().unwrap_or_default();
+            (span.range(), text)
+        };
+        Some(ImportFix {
+            uri: self.uri(&dir.join(file))?,
+            is_missing,
+            options: options
+                .iter()
+                .map(|spans| spans.iter().map(edit).collect())
+                .collect(),
         })
     }
 

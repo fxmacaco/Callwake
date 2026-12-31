@@ -183,6 +183,7 @@ impl DaemonState {
             "lsp/impact" => self.rpc_impact(req, watch).await,
             "lsp/rename" => self.rpc_rename(req, watch).await,
             "lsp/move" => self.rpc_move(req, watch).await,
+            "lsp/imports" => self.rpc_imports(req, watch).await,
             "lsp/context" => self.rpc_context(req, watch).await,
             "lsp/outline" => self.rpc_outline(req, watch).await,
             other => Err(DaemonError::UnknownMethod(other.to_string()).into()),
@@ -230,15 +231,30 @@ impl DaemonState {
         })
     }
 
-    /// Starts the server for a file, if there is none yet, without waiting for it.
+    /// Starts the server for a file, if there is none yet, without waiting for it. For Rust, the
+    /// compiler first does the dependencies, so that both do not need all processors at once.
     fn rpc_warm(self: &Arc<Self>, req: &IpcRequest) -> Result<Value> {
         let (file, workspace_root) = requested_file(req)?;
         let state = Arc::clone(self);
         let client = ClientContext::of(req);
         tokio::spawn(async move {
             let warm = async {
+                if Language::from_path(&file)? == Language::Rust {
+                    let located = state.locate_file(file.clone(), workspace_root.clone());
+                    let (file, project) = located.await?;
+                    let query = CompilerQuery {
+                        workspace_root: workspace_root.clone(),
+                        project,
+                        files: Some(vec![file.clone()]),
+                        file: file.clone(),
+                        directory: None,
+                        whole_workspace: false,
+                        with_hints: false,
+                    };
+                    state.check_compiled(query, &client).await?;
+                }
                 let (session, file) = state.open_session(file, workspace_root, &client).await?;
-                Self::sync_file(session, file).await
+                Self::sync_file(session, file).await.map(drop)
             };
             if let Err(err) = warm.await {
                 // The next request that needs the server reports it.
@@ -412,6 +428,64 @@ impl DaemonState {
             })
             .await?;
         Ok(json!({ "edit": answer.value, "indexing": answer.indexing }))
+    }
+
+    /// Returns ways to add missing imports to a file or to remove unused ones, depending on `step`.
+    /// Each choice is about one import, unless the server corrects all of them at once, and has one
+    /// or more options. The client decides whether to do any of it.
+    async fn rpc_imports(self: &Arc<Self>, req: &IpcRequest, watch: &HangWatch) -> Result<Value> {
+        let params = &req.params;
+        let is_missing = match required_str_param(params, "step")? {
+            "missing" => true,
+            "unused" => false,
+            other => {
+                return Err(CallwakeError::Protocol(format!(
+                    "'step' is neither 'missing' nor 'unused', but '{other}'"
+                )))
+            }
+        };
+        let (file, workspace_root) = requested_file(req)?;
+        if Language::from_path(&file)? == Language::Rust {
+            let (file, project) = self.locate_file(file, workspace_root.clone()).await?;
+            let query = CompilerQuery {
+                workspace_root,
+                project,
+                files: Some(vec![file.clone()]),
+                file,
+                directory: None,
+                whole_workspace: false,
+                with_hints: false,
+            };
+            let client = ClientContext::of(req);
+            let fixes = self.compiled_import_fixes(query, &client).await?;
+            let fixes = fixes.ok_or_else(|| {
+                CallwakeError::Timeout("the compiler is still running, retry in a moment".into())
+            })?;
+            let choices = fixes.iter().filter(|fix| fix.is_missing == is_missing);
+            let choices = choices.map(|fix| {
+                let options = fix.options.iter().map(|places| {
+                    let edits = places
+                        .iter()
+                        .map(|(range, text)| json!({ "range": range, "newText": text }));
+                    let edits: Vec<Value> = edits.collect();
+                    json!({ "changes": { fix.uri.as_str(): edits } })
+                });
+                Value::Array(options.collect())
+            });
+            return Ok(json!({ "choices": choices.collect::<Vec<_>>(), "indexing": false }));
+        }
+        tokio::time::sleep(WATCHER_DELAY).await;
+        let SyncedDocument { session, uri, .. } = self.sync_requested_file(req, watch).await?;
+        let client = &session.client;
+        let diagnostics = params["diagnostics"]
+            .as_array()
+            .map_or(&[][..], Vec::as_slice);
+        let answer = client
+            .answer_when_loaded(QueryScope::Project, self.cold_start(client), || {
+                client.import_fixes(&uri, is_missing, diagnostics)
+            })
+            .await?;
+        Ok(json!({ "choices": answer.value, "indexing": answer.indexing }))
     }
 
     /// Makes sure that the server knows all files which may use `symbol`. Returns false if there are

@@ -24,6 +24,7 @@ use crate::tools::check::{
     CheckTarget,
 };
 use crate::tools::sources::is_own_source;
+use crate::tools::undo::{self, Change};
 use crate::tools::{format_path_display, ToolBackend};
 
 /// Time for each of the two checks, so that both fit into the minute that MCP clients commonly allow
@@ -159,7 +160,7 @@ impl Proposal {
 }
 
 pub(crate) fn refused(reason: impl std::fmt::Display) -> CallwakeError {
-    CallwakeError::Protocol(format!("nothing was changed: {reason}"))
+    CallwakeError::Refused(reason.to_string())
 }
 
 /// What became of the changes.
@@ -186,6 +187,8 @@ pub(crate) struct Attempt {
 pub(crate) struct Judge<'a> {
     pub backend: &'a ToolBackend,
     pub workspace_root: &'a Path,
+    /// What is done, such as `rename a -> b`.
+    pub label: String,
     /// Returns what a message is like if it does not say more than before.
     pub normalize: &'a (dyn Fn(&str) -> String + Sync),
     /// Tells which diagnostics are only reported, whatever their severity is.
@@ -236,7 +239,13 @@ impl Judge<'_> {
         let is_kept = new_errors.is_empty() && problems.is_empty();
         let mut not_restored = Vec::new();
         if is_kept {
-            applied.keep();
+            let (root, label) = (self.workspace_root.to_path_buf(), self.label.clone());
+            let kept = applied.keep();
+            let remember = move || match kept.into_change(&root, label) {
+                Some(change) => undo::record(&change),
+                None => undo::forget(&root),
+            };
+            let _ = spawn_blocking(remember).await;
         } else {
             let left = applied.undo();
             not_restored.extend(left.iter().map(|path| format_path_display(path, None)));
@@ -256,8 +265,7 @@ impl Judge<'_> {
     /// Checks `files` and all that depend on them.
     async fn check(&self, files: Vec<PathBuf>) -> Checked {
         let root = self.workspace_root.to_path_buf();
-        let target = spawn_blocking(move || CheckTarget::of_changes(root, files)).await;
-        let Ok(Some(mut target)) = target else {
+        let Some(mut target) = CheckTarget::of_changes(root, files).await else {
             return Checked::unavailable("the changed files cannot be read");
         };
         target.time_limit = CHECK_LIMIT;
@@ -362,6 +370,20 @@ pub(crate) struct Applied {
     created: Vec<PathBuf>,
 }
 
+/// What [`Applied`] has done.
+pub(crate) struct Kept {
+    written: Vec<FileChange>,
+    moved: Vec<(PathBuf, PathBuf)>,
+    created: Vec<PathBuf>,
+}
+
+impl Kept {
+    /// Returns what is needed to take it back later, unless that is too much.
+    pub fn into_change(self, root: &Path, label: String) -> Option<Change> {
+        Change::new(root, label, self.written, self.moved, self.created)
+    }
+}
+
 impl Applied {
     pub fn write(edits: Edits) -> Result<Self> {
         let mut applied = Self {
@@ -396,10 +418,12 @@ impl Applied {
         Ok(applied)
     }
 
-    pub fn keep(mut self) {
-        self.written.clear();
-        self.moved.clear();
-        self.created.clear();
+    pub fn keep(mut self) -> Kept {
+        Kept {
+            written: std::mem::take(&mut self.written),
+            moved: std::mem::take(&mut self.moved),
+            created: std::mem::take(&mut self.created),
+        }
     }
 
     /// Puts everything back, and returns the files that somebody else has changed since.
@@ -470,6 +494,17 @@ pub(crate) fn describe_list(items: &[String]) -> String {
     let mut listed = items[..count.min(MAX_LISTED)].join(", ");
     if count > MAX_LISTED {
         listed.push_str(&format!(" and {} more", count - MAX_LISTED));
+    }
+    listed
+}
+
+/// Lists `lines` for the end of a path, such as `10,12`.
+pub(crate) fn describe_lines(lines: &[u32]) -> String {
+    const MAX_LINES: usize = 40;
+    let listed: Vec<String> = lines.iter().take(MAX_LINES).map(u32::to_string).collect();
+    let mut listed = listed.join(",");
+    if lines.len() > MAX_LINES {
+        listed.push_str(&format!(" and {} more", lines.len() - MAX_LINES));
     }
     listed
 }

@@ -8,16 +8,16 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
-use crate::daemon::logger::default_log_dir;
 use crate::daemon::registry::{find_executable_in_dir, ResolvedServer};
 use crate::error::{CallwakeError, Result};
 use crate::lsp::client::LspClient;
+use crate::lsp::data::prepare_data_dir;
 use crate::lsp::diagnostics::DiagnosticItem;
+use crate::lsp::untrusted::check_trust;
 use crate::lsp::uri::display_path;
 use crate::lsp::verdict::Verdict;
 
@@ -29,13 +29,6 @@ const JAVA_WITH_XML_LIMITS: u32 = 24;
 
 /// Start of the name of the program to run, followed by its version.
 const LAUNCHER: &str = "org.eclipse.equinox.launcher_";
-
-/// Directories with what the server knows about a project are deleted once it was not used for this
-/// long.
-const KEEP_DATA: Duration = Duration::from_secs(30 * 24 * 60 * 60);
-
-/// Written at every start, because the directory itself keeps its time.
-const USED_FILE: &str = "last-used";
 
 /// Notification that tells when the project is loaded, and how that went.
 pub const STATUS_METHOD: &str = "language/status";
@@ -79,27 +72,10 @@ pub fn initialization_options() -> Value {
     })
 }
 
-/// Fails unless the user trusts the project, whose build the server runs.
-pub fn check_trust(server: &ResolvedServer) -> Result<()> {
-    if server.trust.as_ref().is_none_or(|trust| trust.is_trusted()) {
-        return Ok(());
-    }
-    Err(CallwakeError::Config(
-        "jdtls runs the Gradle or Maven build of a project to load it, so it only starts for \
-         projects in trusted_workspaces of the global configuration"
-            .to_string(),
-    ))
-}
-
 /// Returns the program and arguments that start `server` for the project in `root`.
 pub fn launch_command(server: &ResolvedServer, root: &Path) -> Result<(PathBuf, Vec<String>)> {
     check_trust(server)?;
-    let data = data_dir(root);
-    fs::create_dir_all(&data)?;
-    fs::write(data.join(USED_FILE), "")?;
-    if let Some(parent) = data.parent() {
-        delete_unused(parent, &data);
-    }
+    let data = prepare_data_dir("jdtls", root)?;
     let workspace = display_path(&data.join("data"));
     let Some((home, launcher)) = find_home(&server.executable) else {
         // Some systems install a script of their own, which knows where everything is.
@@ -261,27 +237,6 @@ fn java_version(home: &Path) -> Option<u32> {
     digits.parse().ok()
 }
 
-/// Returns where the server keeps what it knows about the project in `root`.
-fn data_dir(root: &Path) -> PathBuf {
-    let digest = Sha256::digest(display_path(root).as_bytes());
-    let name: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-    let logs = default_log_dir();
-    let cache = logs.parent().unwrap_or(&logs);
-    cache.join("jdtls").join(name)
-}
-
-/// Deletes the data of projects that were not used for a long time, except for `current`.
-fn delete_unused(dir: &Path, current: &Path) {
-    let oldest = SystemTime::now().checked_sub(KEEP_DATA);
-    for entry in fs::read_dir(dir).ok().into_iter().flatten().flatten() {
-        let path = entry.path();
-        let used = fs::metadata(path.join(USED_FILE)).and_then(|file| file.modified());
-        if path != current && used.is_ok_and(|used| Some(used) < oldest) {
-            let _ = fs::remove_dir_all(path);
-        }
-    }
-}
-
 impl LspClient {
     /// Waits until the server has taken all changes of files into account. Returns false if that
     /// takes longer than `limit`.
@@ -337,6 +292,19 @@ pub(super) fn code_name(code: &str) -> Option<&'static str> {
     const SYNTAX: u32 = 0x4000_0000;
     let code: u32 = code.parse().ok()?;
     (code & SYNTAX != 0).then_some(SYNTAX_CODE)
+}
+
+/// Returns the number of the compiler for a name that it does not know, by which the server decides
+/// what to suggest. Reports lack it, see [`code_name`].
+pub(super) fn unknown_name_code(message: &str) -> Option<&'static str> {
+    const UNDEFINED_TYPE: &str = "16777218";
+    const UNDEFINED_NAME: &str = "570425394";
+    if message.ends_with(" cannot be resolved to a type") {
+        return Some(UNDEFINED_TYPE);
+    }
+    message
+        .ends_with(" cannot be resolved")
+        .then_some(UNDEFINED_NAME)
 }
 
 /// Removes the note that the server could not look at all of a file from `items`, together with
@@ -468,6 +436,23 @@ mod tests {
     }
 
     #[test]
+    fn builds_of_other_languages_only_run_in_trusted_projects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        for id in ["roslyn-language-server", "csharp-ls", "kotlin-lsp"] {
+            let mut server = server(tmp.path(), &[]);
+            server.preset_id = id.to_string();
+            server.executable = tmp.path().join(id);
+            server.trust = Some(WorkspaceTrust::new(&root, &GlobalConfig::default()));
+            let error = check_trust(&server).unwrap_err().to_string();
+            assert!(
+                error.contains(id) && error.contains("trusted_workspaces"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
     fn builds_only_run_in_trusted_projects() {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
@@ -482,26 +467,5 @@ mod tests {
         };
         server.trust = Some(WorkspaceTrust::new(&root, &trusted));
         assert!(check_trust(&server).is_ok());
-    }
-
-    #[test]
-    fn unused_data_is_deleted() {
-        let tmp = tempfile::tempdir().unwrap();
-        for (name, days) in [("old", 31), ("recent", 29), ("current", 99)] {
-            let dir = tmp.path().join(name);
-            fs::create_dir_all(&dir).unwrap();
-            let file = fs::File::create(dir.join(USED_FILE)).unwrap();
-            let used = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
-            file.set_modified(used).unwrap();
-        }
-        // Not made by this program, for all it knows.
-        fs::create_dir_all(tmp.path().join("other")).unwrap();
-        delete_unused(tmp.path(), &tmp.path().join("current"));
-        let left = |name: &str| tmp.path().join(name).exists();
-        assert_eq!(
-            ["old", "recent", "current", "other"].map(left),
-            [false, true, true, true]
-        );
-        assert_ne!(data_dir(Path::new("/a")), data_dir(Path::new("/b")));
     }
 }

@@ -1,12 +1,14 @@
 # Callwake
 
-> One Rust binary that keeps language servers running between calls: a persistent LSP daemon, an MCP server with nine tools, and a CLI. It gives AI coding agents and editors diagnostics, references, callers, safe renames, moves and deletions, reviews of uncommitted changes, affected tests, unused code, types and outlines for TypeScript, JavaScript, Python, Rust, Go, Java, C and C++, using language servers installed on the machine. Version 1.1.0, MIT license.
+> One Rust binary that keeps language servers running between calls: a persistent LSP daemon, an MCP server with nine tools, and a CLI. It gives AI coding agents and editors diagnostics, references, callers, safe renames, moves and deletions, corrected imports, reviews of uncommitted changes, affected tests, unused code, types, outlines and maps of a project for TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, C#, C and C++, using language servers installed on the machine. Version 1.1.0, MIT license.
 
 ## Install
 
+- Windows, in PowerShell: `irm https://raw.githubusercontent.com/fxmacaco/callwake/main/install.ps1 | iex`
+- macOS and Linux: `curl -fsSL https://raw.githubusercontent.com/fxmacaco/callwake/main/install.sh | sh`
 - From a checkout of https://github.com/fxmacaco/callwake: `cargo install --path . --locked` (Rust 1.91 or newer)
 
-Run `callwake setup` in the directory with your projects afterwards. It lists the language servers they need, asks, and installs what is missing. It also sets up detected MCP clients. `callwake doctor` shows what was found and the state of the daemon. No configuration file is needed.
+Both scripts start `callwake setup` at the end. Run it again in the directory with your projects at any time. It lists the language servers they need, asks, and installs what is missing. It also sets up detected MCP clients. `callwake doctor` shows what was found and the state of the daemon. No configuration file is needed.
 
 ## MCP configuration (stdio)
 
@@ -21,42 +23,44 @@ Run `callwake setup` in the directory with your projects afterwards. It lists th
 }
 ```
 
-The schema of all nine tools is 2,115 characters, about 529 tokens. Options that are left out of it are marked with *.
+The schema of all nine tools is 2,110 characters, about 528 tokens. Options that are left out of it are marked with *.
 
 ## MCP tools
 
-- `check`: diagnostics, errors first, up to 20, and a line with the status and the scope of the result. Only `complete` without errors means clean. Arguments: `path` (optional file or directory, default is the working directory) `dependents` (also check the files that import it) and `hints`* (also list hints, such as unused variables).
-- `impact`: references to a symbol, counted per file, production code first, then call sites (30 by default). Arguments: `file`, `symbol`, and optionally `depth` (a tree of who calls it, who calls those, and so on), `summary_only`, `path_filter`*, `exclude`*, `limit`*, `offset`*. Here and in the other tools, `file` can name a line, such as `src/cart.ts:12`.
-- `rename`: rename a symbol in the whole project, or without `symbol`, move the file to the path `new_name` and update what imports it. Undone if the changed files or those that depend on them have new errors. Arguments: `file`, `new_name`, and optionally `symbol`, `dry_run`*.
-- `delete`: delete a function or type with its comments, if nothing uses it. Otherwise, it lists the users. Arguments: `file`, `symbol`, and optionally `dry_run`*.
+- `check`: diagnostics, errors first, up to 20, and a line with the status and the scope of the result. Only `complete` without errors means clean. Arguments: `path` (optional file or directory, default is the working directory) `dependents` (also check the files that import it), `fix` (first add missing imports and remove unused ones), `hints`* (also list hints, such as unused variables) and `undo`*.
+- `impact`: references to a symbol, counted per file, production code first, then call sites (30 by default). Arguments: `file`, `symbol`, and optionally `depth` (a tree of who calls it, who calls those, and so on), `summary_only`*, `path_filter`*, `exclude`*, `limit`*, `offset`*. Here and in the other tools, `file` can name a line, such as `src/cart.ts:12`.
+- `rename`: rename a symbol in the whole project, or without `symbol`, move the file to the path `new_name` and update what imports it. Undone if the changed files or those that depend on them have new errors. Arguments: `file`, `new_name`, and optionally `symbol`, `dry_run`*. `undo`* takes back the last rename, move, deletion or correction of imports.
+- `delete`: delete a function or type with its comments, if nothing uses it. Otherwise, it lists the users. Arguments: `file`, `symbol`, and optionally `dry_run`*, `undo`*.
 - `tests`: the tests that depend on changed files, and the command that runs only them. With `run`, it runs them and returns the failures, but only in projects that the user trusts. Arguments: `files`, and optionally `run`.
 - `review`: what the uncommitted changes do: changed functions and how often they are used, errors in the changed files and those that depend on them, and the tests to run. Arguments: optionally `base`* (commit to compare with) and `run`* (also run the tests).
-- `unused`: functions, types and constants that nothing uses. Arguments: optionally `path`.
-- `context`: type signature, documentation and definition of a symbol. Without `file`, where the name is defined, with its code. Arguments: `symbol`, such as `total` or `Cart.total`, and optionally `file`.
-- `outline`: symbols in a file with line ranges. Arguments: `file`.
+- `unused`: functions, types, constants, files and libraries that nothing uses. Arguments: optionally `path`.
+- `context`: type signature, documentation and definition of a symbol. Without `file`, where the name is defined, with its code. Arguments: `symbol`, such as `total` or `Cart.total`, or several with commas in between, and optionally `file`.
+- `outline`: symbols in a file with line ranges, or for a directory, a map of the project: where it starts and which files the others need most. Arguments: `file`, or several with commas in between.
 
 ## CLI
 
 - `callwake setup [directory] [--dry-run] [--yes] [--trust]`: install the language servers that the projects need and set up MCP clients
-- `callwake check [path] [--dependents] [--hints]`
+- `callwake check [path] [--dependents] [--fix] [--hints]`
 - `callwake impact <file> <symbol> [--summary-only] [--path-filter <pattern>] [--exclude <pattern>] [--limit <n>] [--offset <n>] [--line <n>]`
 - `callwake rename <file> <symbol> <new-name> [--dry-run] [--line <n>]`
 - `callwake move <from> <to> [--dry-run]`
 - `callwake delete <file> <symbol> [--dry-run] [--line <n>]`
+- `callwake undo [--dry-run]`
 - `callwake tests <files...> [--run]`
 - `callwake review [path] [--base <commit>] [--run]`
-- `callwake find <name> [--path <path>] [--lines <n>]`
+- `callwake map [directory]`
+- `callwake find <names...> [--path <path>] [--lines <n>]`
 - `callwake callers <file> <symbol> [--depth <n>] [--line <n>]`
 - `callwake unused [path]`
-- `callwake context <file> <symbol> [--line <n>]`
-- `callwake outline <file>`
+- `callwake context <file> <symbols...> [--line <n>]`
+- `callwake outline <files...>`
 - `callwake doctor`, `callwake status`, `callwake stop`
 - `callwake install [--dry-run]`: set up detected MCP clients, or only preview the changes. `callwake install --print-config json|toml` prints a configuration snippet for any other client
 - `callwake hook --file <path>`: post-edit check, always states its status and lists the errors of the file
-- `callwake hook --claude`: the same as a hook of Claude Code, which also keeps it from finishing while files that it changed, or that depend on them, have errors. `callwake install --client claude --with-hook` sets it up
+- `callwake hook --claude`: the same as a hook of Claude Code, which also keeps it from finishing while files that it changed, or that depend on them, have errors that were not there before, and gives it an outline before it reads a huge file. `callwake install --client claude --with-hook` sets it up
 - `callwake bench`, `callwake stats`, `callwake ui` (127.0.0.1:4747), `callwake update [--check]`
 
-`check`, `impact`, `rename`, `move`, `delete`, `tests`, `review`, `find`, `callers`, `unused`, `context`, `outline`, `doctor`, `status`, `stop`, `bench` and `stats` accept `--json`.
+`check`, `impact`, `rename`, `move`, `delete`, `undo`, `tests`, `review`, `map`, `find`, `callers`, `unused`, `context`, `outline`, `doctor`, `status`, `stop`, `bench` and `stats` accept `--json`.
 
 Exit codes: 0 success, 1 error or a check that is `unavailable`, 2 invalid arguments, 3 incomplete result: a `partial` or `stale` check, or a language server that is still indexing. `check` exits with 0 even if it reports errors, so read its output.
 
@@ -67,6 +71,8 @@ Exit codes: 0 success, 1 error or a check that is `unavailable`, 2 invalid argum
 - Rust: `rust-analyzer`, and `cargo` for `check`
 - Go: `gopls`
 - Java: `jdtls`, only in projects that the user trusts, because it runs their Gradle or Maven build
+- Kotlin: `kotlin-lsp`, only in projects that the user trusts
+- C#: `roslyn-language-server`, `csharp-ls`, only in projects that the user trusts
 - C, C++: `clangd`
 
 ## Benchmarks

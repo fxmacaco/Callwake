@@ -254,7 +254,7 @@ fn hooks_of(group: &Value) -> impl Iterator<Item = &Value> {
 /// A hook in the settings of Claude Code.
 struct ClaudeHook {
     event: &'static str,
-    /// The tools after which it runs, for events about tools.
+    /// The tools before or after which it runs, for events about tools.
     matcher: Option<&'static str>,
     args: &'static [&'static str],
     /// In seconds. Longer than the hook waits for a result.
@@ -262,7 +262,13 @@ struct ClaudeHook {
 }
 
 /// See `tools::claude_hook` for what they do.
-const CLAUDE_HOOKS: [ClaudeHook; 3] = [
+const CLAUDE_HOOKS: [ClaudeHook; 4] = [
+    ClaudeHook {
+        event: "PreToolUse",
+        matcher: Some("Read|Edit|Write"),
+        args: &["hook", "--claude"],
+        timeout: 10,
+    },
     ClaudeHook {
         event: "PostToolUse",
         matcher: Some("Edit|Write"),

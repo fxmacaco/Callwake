@@ -2,13 +2,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::json;
+use tokio::task::spawn_blocking;
 use tokio::time::{timeout_at, Instant};
 
 use crate::daemon::root::Language;
 use crate::error::{CallwakeError, Result};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsSummary, MAX_DIAGNOSTICS_CAP};
 use crate::lsp::verdict::{CheckScope, CheckStatus, ScopeKind, Verdict};
-use crate::tools::dependents::find_dependents;
+use crate::tools::dependents::{find_dependents, History};
 use crate::tools::sources::{collect_source_files, plan_check, CheckUnit, SkippedFiles};
 use crate::tools::{confine_to_workspace_of, format_path_display, format_uri_display, ToolBackend};
 
@@ -52,10 +53,10 @@ impl CheckTarget {
     }
 
     /// Adds the files that directly or indirectly depend on those of the target.
-    pub fn with_dependents(self) -> Self {
+    pub async fn with_dependents(self) -> Self {
         let units = self.units.iter();
         let files = units.flat_map(|unit| unit.files.iter().cloned()).collect();
-        match Self::of_changes(self.workspace_root.clone(), files) {
+        match Self::of_changes(self.workspace_root.clone(), files).await {
             Some(target) => Self {
                 truncated: self.truncated || target.truncated,
                 path: self.path,
@@ -69,8 +70,19 @@ impl CheckTarget {
 
     /// Returns the target of all `changed` files in the workspace and those that depend on them.
     /// Changed files may be gone. Returns `None` if there is nothing left to check.
-    pub fn of_changes(workspace_root: PathBuf, changed: Vec<PathBuf>) -> Option<Self> {
-        let found = find_dependents(&workspace_root, &changed);
+    pub async fn of_changes(workspace_root: PathBuf, changed: Vec<PathBuf>) -> Option<Self> {
+        let history = History::of(&workspace_root, &changed).await;
+        // Reads all files of the project.
+        let find = move || Self::of_changes_since(workspace_root, changed, &history);
+        spawn_blocking(find).await.ok()?
+    }
+
+    fn of_changes_since(
+        workspace_root: PathBuf,
+        changed: Vec<PathBuf>,
+        history: &History,
+    ) -> Option<Self> {
+        let found = find_dependents(&workspace_root, &changed, history);
         let mut files = changed;
         files.retain(|file| file.is_file());
         files.extend(found.files.into_iter().filter(|file| file.is_file()));

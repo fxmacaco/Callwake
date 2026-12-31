@@ -50,9 +50,13 @@ impl Dependencies {
             Language::TypeScript | Language::JavaScript => trust.dirs().to_vec(),
             Language::Python => python_environments(server, trust),
             // Their packages are in a directory of the user, named by files that are watched.
-            Language::Rust | Language::Go | Language::Java | Language::C | Language::Cpp => {
-                return None
-            }
+            Language::Rust
+            | Language::Go
+            | Language::Java
+            | Language::Kotlin
+            | Language::CSharp
+            | Language::C
+            | Language::Cpp => return None,
         };
         let installed = installed_in(&places, language);
         Some(Self {

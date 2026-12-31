@@ -14,6 +14,7 @@ use tokio::time::Instant;
 use crate::daemon::root::confine_path_to_workspace;
 use crate::error::Result;
 use crate::lsp::uri::uri_to_path;
+use crate::tools::edits::describe_lines;
 use crate::tools::outline::{is_name, symbols_of_all, OutlineSymbol};
 use crate::tools::path_filter::is_production_path;
 use crate::tools::tsconfig::split_project_note;
@@ -504,6 +505,10 @@ pub fn format_callers_text(summary: &CallersSummary) -> String {
         lines.push("Callers of lines that end with ... were not looked for.".to_string());
     }
     lines.extend(summary.notes.iter().map(|note| format!("Note: {note}")));
+    if !summary.indexing && summary.notes.is_empty() {
+        // Without this, agents search for the name to make sure, which costs far more.
+        lines.push("[status: complete | every call that the language server knows]".to_string());
+    }
     finish_report(lines, summary.indexing)
 }
 
@@ -515,20 +520,13 @@ fn push_callers(of: &Caller, depth: usize, out: &mut Vec<String>) {
             (name, "class" | "struct" | "enum" | "interface") => format!("{} {name}", caller.kind),
             (name, _) => name.to_string(),
         };
-        let first = caller.lines.first().copied().unwrap_or_default();
-        let more = match caller.lines.len() {
-            0 | 1 => String::new(),
-            count => format!(" +{}", count - 1),
-        };
+        let places = describe_lines(&caller.lines);
         let end = match caller.unexplored {
             None => "",
             Some(Unexplored::Repeated) => " (repeated)",
             Some(Unexplored::Limit) => " ...",
         };
-        out.push(format!(
-            "{indent}{name}  {}:{first}{more}{end}",
-            caller.path
-        ));
+        out.push(format!("{indent}{name}  {}:{places}{end}", caller.path));
         push_callers(caller, depth + 1, out);
     }
     match of.tests {
@@ -660,7 +658,8 @@ export { total }
         };
         assert_eq!(
             format_callers_text(&summary),
-            "Callers of 'total' (a.ts:3):\n  none"
+            "Callers of 'total' (a.ts:3):\n  none\n\
+             [status: complete | every call that the language server knows]"
         );
         let mut deep = caller("main", &[30], &[]);
         deep.unexplored = Some(Unexplored::Limit);
@@ -673,13 +672,14 @@ export { total }
         assert_eq!(
             format_callers_text(&summary),
             "Callers of 'total' (a.ts:3):
-  pay  a.ts:10 +1
+  pay  a.ts:10,12
     main  a.ts:30 ...
     show  a.ts:20 (repeated)
     and 2 tests
   (top level)  a.ts:40
   and 1 test
-Callers of lines that end with ... were not looked for."
+Callers of lines that end with ... were not looked for.
+[status: complete | every call that the language server knows]"
         );
     }
 }

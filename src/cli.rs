@@ -38,19 +38,23 @@ use crate::tools::check::{
     execute_check_on, failed_check, format_check_text, resolve_check_target, CheckTarget,
 };
 use crate::tools::claude_hook::execute_claude_hook;
-use crate::tools::context::{execute_context, format_context_text};
 use crate::tools::delete::{execute_delete, format_delete_text};
 use crate::tools::edits::ChangeOutcome;
-use crate::tools::find::{execute_find, format_find_text, DEFAULT_LINES};
+use crate::tools::find::{FindSummary, DEFAULT_LINES};
 use crate::tools::hook::execute_hook;
 use crate::tools::impact::{
     execute_impact, format_impact_text, ImpactOptions, DEFAULT_IMPACT_LIMIT,
 };
+use crate::tools::imports::{execute_fix_imports, format_imports_text, resolve_target};
+use crate::tools::map::{execute_map, format_map_text};
 use crate::tools::move_file::{execute_move, format_move_text};
-use crate::tools::outline::{execute_outline, format_outline_text};
 use crate::tools::path_filter::split_patterns;
 use crate::tools::rename::{execute_rename, format_rename_text, RenameOutcome};
 use crate::tools::review::{execute_review, format_review_text, DEFAULT_BASE};
+use crate::tools::several::{
+    context_of_all, find_all, outline_all, split_list, split_paths, Answers,
+};
+use crate::tools::undo::{execute_undo, format_undo_text};
 use crate::tools::unused::{execute_unused, format_unused_text};
 use crate::tools::{ToolBackend, INDEXING_WARNING};
 use crate::ui::{run_ui_server, DEFAULT_UI_PORT};
@@ -105,6 +109,9 @@ pub enum Commands {
 
     /// Delete a function or type with its comments, unless it is still used.
     Delete(DeleteArgs),
+    /// Take back the last rename, move, deletion or correction of imports that callwake has made in
+    /// this project, unless the files were changed since.
+    Undo(UndoArgs),
 
     /// List functions, types and constants that nothing in the project uses.
     Unused(UnusedArgs),
@@ -116,11 +123,15 @@ pub enum Commands {
     /// errors, and which tests to run.
     Review(ReviewArgs),
 
-    /// Inspect hover signature, definition, and surrounding context for a symbol.
-    Context(SymbolQueryArgs),
+    /// Inspect hover signature, definition, and surrounding context for symbols in a file.
+    Context(ContextArgs),
 
-    /// List compact document symbols and line ranges for a file.
+    /// List compact document symbols and line ranges for files.
     Outline(OutlineArgs),
+
+    /// Describe a project in about a page: where it starts, which files the others need most, and
+    /// what these are for.
+    Map(MapArgs),
 
     /// Find where something is defined by its name alone, and show its code.
     Find(FindArgs),
@@ -202,6 +213,10 @@ pub struct CheckArgs {
     #[arg(long)]
     pub dependents: bool,
 
+    /// Before that, add missing imports and remove unused ones, unless that leads to new errors.
+    #[arg(long)]
+    pub fix: bool,
+
     /// Also list hints, which are suggestions and not problems. Otherwise, they are only counted.
     #[arg(long)]
     pub hints: bool,
@@ -255,6 +270,24 @@ pub struct SymbolQueryArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ContextArgs {
+    /// Path to the source file containing the symbols.
+    pub file: PathBuf,
+
+    /// Identifier names to locate.
+    #[arg(required = true)]
+    pub symbols: Vec<String>,
+
+    /// Optional 1-based line hint to disambiguate multiple occurrences.
+    #[arg(long)]
+    pub line: Option<u32>,
+
+    /// Output structured JSON, as a list if there are several symbols.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
 pub struct RenameArgs {
     /// Path to a source file containing the symbol.
     pub file: PathBuf,
@@ -287,6 +320,17 @@ pub struct MoveArgs {
     pub to: PathBuf,
 
     /// Only show what would change.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Output structured JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UndoArgs {
+    /// Only show what would be taken back.
     #[arg(long)]
     pub dry_run: bool,
 
@@ -344,8 +388,20 @@ pub struct TestsArgs {
 
 #[derive(Debug, Args)]
 pub struct OutlineArgs {
-    /// Path to the source file to outline.
-    pub file: PathBuf,
+    /// Paths to the source files to outline.
+    #[arg(required = true)]
+    pub files: Vec<String>,
+
+    /// Output structured JSON, as a list if there are several files.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct MapArgs {
+    /// Directory to describe.
+    #[arg(default_value = ".")]
+    pub path: PathBuf,
 
     /// Output structured JSON.
     #[arg(long)]
@@ -354,18 +410,19 @@ pub struct OutlineArgs {
 
 #[derive(Debug, Args)]
 pub struct FindArgs {
-    /// Name of a function, type or anything else, optionally with what it is in: Cart.total.
-    pub name: String,
+    /// Names of functions, types or anything else, optionally with what they are in: Cart.total.
+    #[arg(required = true)]
+    pub names: Vec<String>,
 
     /// Only look in this directory or file.
     #[arg(long)]
     pub path: Option<PathBuf>,
 
-    /// Maximum number of lines of code to show.
+    /// Maximum number of lines of code to show for each name. Several names get less.
     #[arg(long, default_value_t = DEFAULT_LINES)]
     pub lines: usize,
 
-    /// Output structured JSON.
+    /// Output structured JSON, as a list if there are several names.
     #[arg(long)]
     pub json: bool,
 }
@@ -404,8 +461,9 @@ pub struct HookArgs {
     #[arg(long, required_unless_present = "claude")]
     pub file: Option<PathBuf>,
 
-    /// Answer the hooks of Claude Code, which describe the event on the standard input: PostToolUse
-    /// checks the edited file, Stop everything that was changed and what depends on it.
+    /// Answer the hooks of Claude Code, which describe the event on the standard input: PreToolUse
+    /// has the outline of a huge file, PostToolUse checks the edited file, and Stop everything that
+    /// was changed and what depends on it.
     #[arg(long, conflicts_with = "file")]
     pub claude: bool,
 
@@ -475,7 +533,8 @@ pub enum PrintFormatArg {
 
 #[derive(Debug, Args)]
 pub struct SetupArgs {
-    /// Directory with one or more projects (defaults to current working directory).
+    /// Directory with one or more projects (defaults to current working directory, or asks in the
+    /// home directory).
     pub path: Option<PathBuf>,
 
     /// Do everything that is listed without asking, except for trusting the directory.
@@ -486,7 +545,7 @@ pub struct SetupArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Add the directory to trusted_workspaces, which Java projects need.
+    /// Add the directory to trusted_workspaces, which projects in Java, Kotlin and C# need.
     #[arg(long)]
     pub trust: bool,
 
@@ -517,7 +576,8 @@ pub struct InstallArgs {
     #[arg(long)]
     pub with_rules: bool,
 
-    /// Check every file that Claude Code edits, with a PostToolUse hook in its settings.
+    /// Check every file that Claude Code edits, and everything again before it finishes, with hooks
+    /// in its settings.
     #[arg(long)]
     pub with_hook: bool,
 
@@ -578,11 +638,13 @@ pub async fn run() -> Result<ExitCode> {
         Commands::Rename(args) => return handle_rename(args).await,
         Commands::Move(args) => return handle_move(args).await,
         Commands::Delete(args) => return handle_delete(args).await,
+        Commands::Undo(args) => return handle_undo(args).await,
         Commands::Unused(args) => return handle_unused(args).await,
         Commands::Tests(args) => return handle_tests(args).await,
         Commands::Review(args) => return handle_review(args).await,
         Commands::Context(args) => return handle_context(args).await,
         Commands::Outline(args) => return handle_outline(args).await,
+        Commands::Map(args) => return handle_map(args).await,
         Commands::Find(args) => return handle_find(args).await,
         Commands::Callers(args) => return handle_callers(args).await,
         Commands::Mcp => run_mcp_stdio().await,
@@ -601,7 +663,7 @@ pub async fn run() -> Result<ExitCode> {
         Commands::Bench(args) => handle_bench(args).await,
         Commands::Setup(args) => {
             let opts = SetupOptions {
-                dir: args.path.unwrap_or_else(|| PathBuf::from(".")),
+                dir: args.path,
                 yes: args.yes,
                 dry_run: args.dry_run,
                 trust: args.trust,
@@ -911,6 +973,18 @@ async fn handle_check(args: CheckArgs) -> Result<ExitCode> {
         let cwd = std::env::current_dir().ok();
         Ok(format_check_text(summary, cwd.as_deref()))
     };
+    let fixed = if args.fix {
+        let change = async {
+            let target = resolve_target(args.path.clone()).await?;
+            execute_fix_imports(&backend, &target).await
+        };
+        let Some(fixed) = unless_interrupted(Box::pin(change)).await? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        Some(fixed)
+    } else {
+        None
+    };
     let (target, summary) = match run_check(&backend, &args).await {
         Ok(checked) => checked,
         Err(err) => {
@@ -919,7 +993,16 @@ async fn handle_check(args: CheckArgs) -> Result<ExitCode> {
             return Err(err);
         }
     };
-    let output = render(&summary)?;
+    let mut output = render(&summary)?;
+    if let Some(fixed) = &fixed {
+        output = if args.json {
+            let mut value = serde_json::to_value(&summary)?;
+            value["imports"] = serde_json::to_value(fixed)?;
+            serde_json::to_string_pretty(&value)?
+        } else {
+            format!("{}\n{output}", format_imports_text(fixed))
+        };
+    }
     println!("{output}");
     if summary.status != CheckStatus::Unavailable {
         record_tool_invocation(
@@ -939,7 +1022,7 @@ async fn run_check(
     let mut target = resolve_check_target(args.path.as_deref())?;
     target.with_hints = args.hints;
     if args.dependents {
-        target = target.with_dependents();
+        target = target.with_dependents().await;
     }
     let summary = execute_check_on(backend, &target).await?;
     Ok((target, summary))
@@ -1039,6 +1122,37 @@ async fn handle_delete(args: DeleteArgs) -> Result<ExitCode> {
         output.len() as u64 + 1,
     );
     Ok(change_exit_code(summary.outcome, summary.status))
+}
+
+async fn handle_undo(args: UndoArgs) -> Result<ExitCode> {
+    let started = Instant::now();
+    let summary = execute_undo(args.dry_run).await?;
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_undo_text(&summary)
+    };
+    println!("{output}");
+    record_tool_invocation("undo", None, started.elapsed(), output.len() as u64 + 1);
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn handle_map(args: MapArgs) -> Result<ExitCode> {
+    let backend = ToolBackend::cli();
+    let started = Instant::now();
+    let summary = Box::pin(execute_map(&backend, &args.path)).await?;
+    let output = if args.json {
+        serde_json::to_string_pretty(&summary)?
+    } else {
+        format_map_text(&summary)
+    };
+    record_tool_invocation(
+        "map",
+        Some(&args.path),
+        started.elapsed(),
+        output.len() as u64 + 1,
+    );
+    Ok(print_result(&output, args.json, summary.indexing))
 }
 
 async fn handle_unused(args: UnusedArgs) -> Result<ExitCode> {
@@ -1146,41 +1260,43 @@ async fn handle_review(args: ReviewArgs) -> Result<ExitCode> {
     })
 }
 
-async fn handle_context(args: SymbolQueryArgs) -> Result<ExitCode> {
+async fn handle_context(args: ContextArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
-    let summary = execute_context(&backend, &args.file, &args.symbol, args.line).await?;
-    let output = if args.json {
-        serde_json::to_string_pretty(&summary)?
+    let symbols = split_list(&args.symbols);
+    let answers = context_of_all(&backend, &args.file, &symbols, args.line).await?;
+    print_answers("context", Some(&args.file), started, args.json, &answers)
+}
+
+/// Prints the results for several names or files, and returns the matching exit code.
+fn print_answers<T: Serialize>(
+    tool: &str,
+    file: Option<&Path>,
+    started: Instant,
+    json: bool,
+    answers: &Answers<T>,
+) -> Result<ExitCode> {
+    let output = if json {
+        answers.json()?
     } else {
-        format_context_text(&summary)
+        answers.text()
     };
-    record_tool_invocation(
-        "context",
-        Some(&args.file),
-        started.elapsed(),
-        output.len() as u64 + 1,
-    );
-    Ok(print_result(&output, args.json, summary.indexing))
+    record_tool_invocation(tool, file, started.elapsed(), output.len() as u64 + 1);
+    let code = print_result(&output, json, answers.is_indexing());
+    Ok(if answers.has_failed() {
+        ExitCode::FAILURE
+    } else {
+        code
+    })
 }
 
 async fn handle_find(args: FindArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
-    let find = execute_find(&backend, &args.name, args.path.as_deref(), args.lines);
-    let summary = Box::pin(find).await?;
-    let output = if args.json {
-        serde_json::to_string_pretty(&summary)?
-    } else {
-        format_find_text(&summary)
-    };
-    record_tool_invocation(
-        "find",
-        summary.first_file(),
-        started.elapsed(),
-        output.len() as u64 + 1,
-    );
-    Ok(print_result(&output, args.json, summary.indexing))
+    let names = split_list(&args.names);
+    let answers = find_all(&backend, &names, args.path.as_deref(), args.lines).await?;
+    let first = answers.found().find_map(FindSummary::first_file);
+    print_answers("find", first, started, args.json, &answers)
 }
 
 async fn handle_callers(args: CallersArgs) -> Result<ExitCode> {
@@ -1211,19 +1327,10 @@ async fn handle_callers(args: CallersArgs) -> Result<ExitCode> {
 async fn handle_outline(args: OutlineArgs) -> Result<ExitCode> {
     let backend = ToolBackend::cli();
     let started = Instant::now();
-    let summary = execute_outline(&backend, &args.file).await?;
-    let output = if args.json {
-        serde_json::to_string_pretty(&summary)?
-    } else {
-        format_outline_text(&summary)
-    };
-    record_tool_invocation(
-        "outline",
-        Some(&args.file),
-        started.elapsed(),
-        output.len() as u64 + 1,
-    );
-    Ok(print_result(&output, args.json, summary.indexing))
+    let files = split_paths(&args.files);
+    let answers = outline_all(&backend, &files).await?;
+    let first = files.first().map(PathBuf::as_path);
+    print_answers("outline", first, started, args.json, &answers)
 }
 
 fn handle_stats(args: StatsArgs) -> Result<()> {

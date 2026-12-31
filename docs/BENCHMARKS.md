@@ -42,6 +42,25 @@ python bench/video/measure.py --repos /path/to/repos --path node_modules/.bin   
 python bench/video/render.py                                                    # draws the animation from it
 ```
 
+## Whole tasks with and without Callwake
+
+The numbers above are for single questions. This is what Claude Code used for three whole tasks, each given to one agent that had Callwake and one that did not, on 2026-12-31. The project is Callwake 1.1.0 itself, with about 50,800 lines of Rust.
+
+| Task | Without Callwake | With Callwake | |
+| --- | ---: | ---: | ---: |
+| Rename the method `ProgressTracker::state`, one of many things with this name | 27,448 and 17,869 tokens | 12,847 and 10,129 tokens | 49% fewer |
+| List all functions that call `confine_path_in_workspace`, and the callers of those | 21,207 and 18,689 tokens | 12,809 and 13,257 tokens | 35% fewer |
+| Explain how `rename` works, from the command line to the files | 40,240 tokens | 36,955 tokens | 8% fewer |
+
+All ten results were right: the renamed copies are identical and compile, the lists match a separate search of the source, and all line numbers in the explanations are correct. So Callwake saved reading here, but did not make the answers better.
+
+- **The more a task is about reading code, the less Callwake helps.** To explain how something works, both agents read the same functions.
+- Two runs per cell, or one for the last task, are few. The two runs without Callwake of the first task differ by a third, so take the percentages, which compare the averages, as a rough size.
+- Between the first and the second run with Callwake, `callers` and `rename` were changed to list all lines, because the agents had searched for them again. The last task was not repeated.
+- Tokens are what the conversation grew by, from the first request to the end of the last reply. The roughly 48,000 tokens that each agent starts with are the same on both sides and are left out. As every request sends the whole conversation again, fewer steps also save: the agents with Callwake made 3 to 4 requests for the first two tasks, and the others 4 to 5.
+- The agents were subagents of Claude Code with Claude Sonnet 5.6. They ran `callwake` as a command that the task described in 154 tokens, with the project already loaded. The MCP server, which takes about 530 tokens for its tools, and the hooks were not part of this.
+- Times are left out, because the agents ran at the same time.
+
 ## Setup
 
 | | |

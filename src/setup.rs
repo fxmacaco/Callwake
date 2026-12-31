@@ -24,6 +24,7 @@ use crate::install::{
     InstallOptions, InstallRunReport,
 };
 use crate::lsp::java;
+use crate::lsp::untrusted::check_trust;
 use crate::lsp::uri::display_path;
 use crate::tools::sources::languages_in;
 use crate::update::{
@@ -114,8 +115,9 @@ pub fn installed_dirs() -> Vec<PathBuf> {
 
 #[derive(Debug, Clone, Default)]
 pub struct SetupOptions {
-    /// Directory with one or more projects.
-    pub dir: PathBuf,
+    /// Directory with one or more projects. Without it, the current one counts, unless it
+    /// contains everything that the user has.
+    pub dir: Option<PathBuf>,
     /// Do everything that is listed without asking.
     pub yes: bool,
     pub dry_run: bool,
@@ -163,13 +165,26 @@ enum State {
 }
 
 pub async fn run_setup(opts: &SetupOptions) -> Result<()> {
-    let dir = fs::canonicalize(&opts.dir)?;
-    let shown = display_path(&dir);
+    let dir = match &opts.dir {
+        Some(dir) => Some(fs::canonicalize(dir)?),
+        None => project_dir(!opts.dry_run)?,
+    };
+    let shown = dir.as_deref().map(display_path).unwrap_or_default();
     let global = load_user_config()?;
-    let needs = find_needs(&dir, &global);
-    println!("Source files in {shown}:");
-    if needs.is_empty() {
-        println!("  none in a language that callwake supports");
+    let find = |global: &GlobalConfig| {
+        let needs = dir.as_deref().map(|dir| find_needs(dir, global));
+        needs.unwrap_or_default()
+    };
+    let needs = find(&global);
+    if dir.is_none() {
+        println!(
+            "For the languages of your projects, run callwake setup again in their directory."
+        );
+    } else {
+        println!("Source files in {shown}:");
+        if needs.is_empty() {
+            println!("  none in a language that callwake supports");
+        }
     }
     for need in &needs {
         println!("  {}", describe(need));
@@ -185,7 +200,7 @@ pub async fn run_setup(opts: &SetupOptions) -> Result<()> {
         None => Vec::new(),
     };
     let wants_trust = needs.iter().any(|need| {
-        need.language == Language::Java && !WorkspaceTrust::new(&need.root, &global).is_trusted()
+        runs_builds(need.language) && !WorkspaceTrust::new(&need.root, &global).is_trusted()
     });
     let steps = steps(&needs, &changes);
     if steps.is_empty() {
@@ -225,7 +240,7 @@ pub async fn run_setup(opts: &SetupOptions) -> Result<()> {
     println!("\nResult:");
     let global = load_user_config()?;
     let mut is_complete = true;
-    for need in find_needs(&dir, &global) {
+    for need in find(&global) {
         is_complete &= matches!(need.state, State::Ready { .. });
         println!("  {}", describe(&need));
     }
@@ -237,6 +252,25 @@ pub async fn run_setup(opts: &SetupOptions) -> Result<()> {
         println!("Restart your clients to use callwake.");
     }
     Ok(())
+}
+
+/// Returns the current directory. If that has everything of the user or of a disk, it is no place to
+/// look for projects or to trust, so they are asked for one, which they can leave out.
+fn project_dir(may_ask: bool) -> Result<Option<PathBuf>> {
+    let dir = fs::canonicalize(env::current_dir()?)?;
+    let home = resolve_home_dir(None).and_then(|home| Ok(fs::canonicalize(home)?));
+    if dir.parent().is_some() && !home.is_ok_and(|home| home.starts_with(&dir)) {
+        return Ok(Some(dir));
+    }
+    if !may_ask {
+        return Ok(None);
+    }
+    let answer = ask("Where are your projects? (a directory, or Enter to leave them out)")?;
+    // Windows puts quotes around paths that are copied or dropped.
+    match answer.trim_matches(['"', '\'', ' ']) {
+        "" => Ok(None),
+        answer => Ok(Some(fs::canonicalize(dir.join(answer))?)),
+    }
 }
 
 /// Finds out which languages there are in `dir`, and whether each has a server.
@@ -254,9 +288,7 @@ fn find_needs(dir: &Path, global: &GlobalConfig) -> Vec<Need> {
                 },
                 Ok(ServerSearch::Found(server)) => match java::missing_java(&server) {
                     Some(problem) => State::Broken(format!("{} {problem}", server.preset_id)),
-                    None if java::check_trust(&server).is_err() && language == Language::Java => {
-                        State::Untrusted
-                    }
+                    None if check_trust(&server).is_err() => State::Untrusted,
                     None => State::Ready {
                         server: server.preset_id,
                         path: server.executable,
@@ -277,6 +309,9 @@ fn source_of(preset: &ServerPreset) -> Source {
     let line = preset.install_hint;
     if let Some(archive) = archive(preset.id, env::consts::OS, env::consts::ARCH) {
         return Source::Archive(archive);
+    }
+    if line.starts_with("https://") {
+        return Source::Manual(format!("install {} from {line}", preset.binary_name));
     }
     let Some(name) = line.split(' ').next().filter(|name| *name != "callwake") else {
         return Source::Manual(format!(
@@ -485,10 +520,18 @@ fn changed_files(report: &InstallRunReport) -> Vec<(&'static str, PathBuf)> {
     files
 }
 
+/// Tells whether servers for `language` run the build of a project to load it.
+fn runs_builds(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Java | Language::Kotlin | Language::CSharp
+    )
+}
+
 fn trust_hint(dir: &str) -> String {
     format!(
-        "Java projects are only loaded in directories that you trust, because that runs their \
-         Gradle or Maven\nbuild. Trust all projects in {dir}\nonly if you would also build them. \
+        "Projects in Java, Kotlin and C# are only loaded in directories that you trust, because \
+         that runs their\nbuild. Trust all projects in {dir}\nonly if you would also build them. \
          Callwake then also uses the language servers and tests that come\nwith them. To do so \
          later: callwake setup --trust"
     )
@@ -517,17 +560,19 @@ fn trust(dir: &str) -> Result<()> {
 
 /// Asks the user a question. Without one to ask, the answer is no.
 fn confirm(question: &str) -> Result<bool> {
-    if !io::stdin().is_terminal() {
-        return Ok(false);
-    }
-    print!("{question} [y/N] ");
-    io::stdout().flush()?;
+    let answer = ask(&format!("{question} [y/N]"))?;
+    Ok(matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Returns the answer of the user, which is empty if nobody can give one.
+fn ask(question: &str) -> Result<String> {
     let mut answer = String::new();
-    io::stdin().read_line(&mut answer)?;
-    Ok(matches!(
-        answer.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes"
-    ))
+    if io::stdin().is_terminal() {
+        print!("{question} ");
+        io::stdout().flush()?;
+        io::stdin().read_line(&mut answer)?;
+    }
+    Ok(answer.trim().to_string())
 }
 
 #[cfg(test)]

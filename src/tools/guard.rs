@@ -26,11 +26,12 @@ use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticSeverity, DiagnosticsSum
 use crate::lsp::uri::uri_to_path;
 use crate::lsp::verdict::{CheckStatus, Verdict};
 use crate::stats::{default_stats_path, now_unix_ms, record_for_client};
+use crate::tools::before::{forget_errors, known_errors};
 use crate::tools::check::{execute_check_on, failed_check, short_reason, single_line, CheckTarget};
 use crate::tools::claude_hook::{shorten, CLIENT};
 use crate::tools::dependents::project_dir;
 use crate::tools::sources::source_files_written_since;
-use crate::tools::warm::{self, starts_slowly};
+use crate::tools::warm;
 use crate::tools::{format_path_display, ToolBackend};
 
 /// How often in a row Claude is held back, even if every attempt leads to other errors.
@@ -40,7 +41,7 @@ const MAX_ATTEMPTS: u32 = 5;
 const MAX_WRITTEN_FILES: usize = 200;
 
 /// Diagnostics looked at. More than are ever shown, because accepted ones are among them.
-const MAX_COMPARED: usize = 10_000;
+pub(crate) const MAX_COMPARED: usize = 10_000;
 
 /// Errors listed for Claude.
 const MAX_LISTED: usize = 20;
@@ -55,15 +56,15 @@ const KEEP_SESSIONS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const EDITING_TASKS: &[&str] = &["subagent", "teammate", "workflow"];
 
 /// An error, no matter in which line it is, since that changes with every edit.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-struct Problem {
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub(crate) struct Problem {
     uri: String,
     code: Option<String>,
     message: String,
 }
 
 impl Problem {
-    fn of(item: &DiagnosticItem) -> Self {
+    pub(crate) fn of(item: &DiagnosticItem) -> Self {
         Self {
             uri: item.uri.clone(),
             code: item.code.clone(),
@@ -89,8 +90,8 @@ struct State {
     attempts: u32,
     /// What the user was told about files that could not be checked.
     explained: BTreeSet<String>,
-    /// The last file that was changed in a language whose server takes long to start.
-    last_slow: Option<PathBuf>,
+    /// The last file that was changed.
+    last_changed: Option<PathBuf>,
 }
 
 /// What to do when Claude wants to finish.
@@ -121,8 +122,8 @@ impl State {
         if !self.reported.is_empty() && changed.is_empty() {
             return false;
         }
-        if let Some(file) = changed.iter().rfind(|file| starts_slowly(file)) {
-            self.last_slow = Some(file.clone());
+        if let Some(file) = changed.last() {
+            self.last_changed = Some(file.clone());
         }
         self.pending.extend(changed);
         !self.pending.is_empty()
@@ -197,6 +198,8 @@ pub(crate) struct Session {
     /// The edited files, one JSON string per line. Only ever appended to, since edits can happen at
     /// the same time.
     edits: PathBuf,
+    /// See [`crate::tools::before`].
+    pub(crate) notes: PathBuf,
 }
 
 impl Session {
@@ -205,7 +208,7 @@ impl Session {
         Self::in_dir(&sessions_dir(), event["session_id"].as_str()?)
     }
 
-    fn in_dir(dir: &Path, id: &str) -> Option<Self> {
+    pub(crate) fn in_dir(dir: &Path, id: &str) -> Option<Self> {
         if id.is_empty() {
             return None;
         }
@@ -218,6 +221,7 @@ impl Session {
         Some(Self {
             state: dir.join(format!("{name}.json")),
             edits: dir.join(format!("{name}.edits")),
+            notes: dir.join(format!("{name}.notes")),
         })
     }
 
@@ -255,13 +259,18 @@ impl Session {
         if fs::rename(&self.edits, &taken).is_err() {
             return BTreeSet::new();
         }
-        let edits = fs::read_to_string(&taken).unwrap_or_default();
+        let edits = read_edits(&taken);
         let _ = fs::remove_file(&taken);
-        let files = edits.lines().filter_map(|line| {
-            let file: String = serde_json::from_str(line).ok()?;
-            Some(PathBuf::from(file))
-        });
-        files.collect()
+        edits
+    }
+
+    /// Returns when the user sent the last message, and the files that Claude has edited and that
+    /// were not checked at the end yet.
+    pub(crate) fn changes_so_far(&self) -> (Option<u64>, BTreeSet<PathBuf>) {
+        let state = self.load();
+        let mut edited = state.pending;
+        edited.extend(read_edits(&self.edits));
+        (state.turn_started, edited)
     }
 
     fn load(&self) -> State {
@@ -278,6 +287,15 @@ impl Session {
         fs::write(&self.state, serde_json::to_vec(state)?)?;
         Ok(())
     }
+}
+
+fn read_edits(path: &Path) -> BTreeSet<PathBuf> {
+    let edits = fs::read_to_string(path).unwrap_or_default();
+    let files = edits.lines().filter_map(|line| {
+        let file: String = serde_json::from_str(line).ok()?;
+        Some(PathBuf::from(file))
+    });
+    files.collect()
 }
 
 /// The directory for all sessions, next to the statistics.
@@ -303,11 +321,15 @@ fn forget_old_sessions(dir: &Path) {
 pub(crate) async fn begin_turn(event: &Value, dirs: Vec<PathBuf>) -> Result<()> {
     if let Some(session) = Session::of(event) {
         let mut state = session.load();
+        // Otherwise the last turn was interrupted, and errors may be left that Claude has caused.
+        if session.changes_so_far().1.is_empty() {
+            forget_errors(&session)?;
+        }
         state.begin_turn(now_unix_ms());
         session.save(&state)?;
         forget_old_sessions(&sessions_dir());
         let message = event["prompt"].as_str().unwrap_or_default().to_string();
-        warm::prepare(dirs, state.last_slow, message).await;
+        warm::prepare(dirs, state.last_changed, message).await;
     }
     Ok(())
 }
@@ -354,15 +376,32 @@ pub(crate) async fn review(
         .map_err(std::io::Error::from)?
     };
 
+    let mut old = 0;
     let decision = if state.needs_check(changed) {
         let limit = max_wait.saturating_sub(ANSWER_TIME).max(ANSWER_TIME);
-        let found = check_changes(&state.pending, &roots, started + limit).await;
+        let mut found = check_changes(&state.pending, &roots, started + limit).await;
+        old = known_errors(&session).take_from(&mut found.errors);
         let first = state.pending.first().map(PathBuf::as_path);
         record_for_client("hook", first, started.elapsed(), 0, CLIENT);
         let covers = |uri: &str| is_one_of(uri, &found.files);
         state.decide(found.errors, covers, found.is_cut, found.gap, begun)
     } else {
         state.decide_unchanged()
+    };
+    let decision = match decision {
+        Decision::Finish if old > 0 => {
+            let message = format!(
+                "callwake: {} in files that Claude changed or that depend on them {} there before.",
+                count_errors(old),
+                if old == 1 { "was" } else { "were" }
+            );
+            if state.explained.insert(message.clone()) {
+                Decision::Tell(message)
+            } else {
+                Decision::Finish
+            }
+        }
+        decision => decision,
     };
     // Without a memory of it, the same errors would hold Claude back again and again.
     session.save(&state)?;
@@ -372,7 +411,7 @@ pub(crate) async fn review(
         Decision::Tell(message) => Some(json!({ "systemMessage": shorten(&message).trim_end() })),
         Decision::HoldBack(errors) => Some(json!({
             "decision": "block",
-            "reason": format_errors(&errors, cwd),
+            "reason": format_errors(&errors, old, cwd),
         })),
     })
 }
@@ -388,7 +427,7 @@ fn is_being_edited(event: &Value) -> bool {
 
 /// Returns the source files that were written `since` then in the projects of the `edited` files and
 /// of `dirs`, by whatever means.
-fn written_files(
+pub(crate) fn written_files(
     edited: &BTreeSet<PathBuf>,
     roots: &[PathBuf],
     dirs: &[PathBuf],
@@ -448,8 +487,8 @@ async fn check_changes(pending: &BTreeSet<PathBuf>, roots: &[PathBuf], until: In
         }
         let limit = until.saturating_duration_since(Instant::now());
         let root = root.clone();
-        let target = spawn_blocking(move || CheckTarget::of_changes(root, files));
-        let Ok(Ok(target)) = timeout(limit, target).await else {
+        let target = CheckTarget::of_changes(root, files);
+        let Ok(target) = timeout(limit, target).await else {
             found.gap = Some("no answer in time".to_string());
             continue;
         };
@@ -488,7 +527,7 @@ async fn check_changes(pending: &BTreeSet<PathBuf>, roots: &[PathBuf], until: In
     found
 }
 
-fn is_one_of(uri: &str, files: &BTreeSet<PathBuf>) -> bool {
+pub(crate) fn is_one_of(uri: &str, files: &BTreeSet<PathBuf>) -> bool {
     uri_to_path(uri).is_ok_and(|path| {
         // The server decides what it reports on, and could name a file on another computer.
         !leads_off_disk(&path, Path::new(""))
@@ -496,8 +535,8 @@ fn is_one_of(uri: &str, files: &BTreeSet<PathBuf>) -> bool {
     })
 }
 
-/// Tells Claude why it cannot finish yet.
-fn format_errors(errors: &[DiagnosticItem], cwd: Option<&Path>) -> String {
+/// Tells Claude why it cannot finish yet. There are `old` errors more that it has not caused.
+fn format_errors(errors: &[DiagnosticItem], old: usize, cwd: Option<&Path>) -> String {
     let mut text = format!(
         "[callwake] Not finished yet: {} in files that you changed or that depend on them.\n",
         count_errors(errors.len())
@@ -519,6 +558,9 @@ fn format_errors(errors: &[DiagnosticItem], cwd: Option<&Path>) -> String {
     }
     if more > 0 {
         text.push_str(&format!("...and {more} more\n"));
+    }
+    if old > 0 {
+        text.push_str(&format!("{old} more, not listed, were there before.\n"));
     }
     let mut text = shorten(&text);
     text.push_str(
@@ -576,6 +618,7 @@ mod tests {
         assert_eq!(
             state,
             State {
+                last_changed: Some(PathBuf::from("b.ts")),
                 attempts: 1,
                 ..State::default()
             }
@@ -716,7 +759,7 @@ mod tests {
             error("a.ts", "one\n  thing"),
             error("b.ts", "third"),
         ];
-        let text = format_errors(&errors, Some(Path::new("/repo")));
+        let text = format_errors(&errors, 0, Some(Path::new("/repo")));
         let expected = "[callwake] Not finished yet: 3 errors in files that you changed or that \
                         depend on them.\n";
         assert!(text.starts_with(expected), "{text}");
@@ -724,6 +767,11 @@ mod tests {
         assert!(text.contains("a.ts\n  L4:2 one thing\n"), "{text}");
         assert!(
             text.contains("b.ts\n  L4:2 second\n  L4:2 third\nFix"),
+            "{text}"
+        );
+        let text = format_errors(&errors, 2, None);
+        assert!(
+            text.contains("\n2 more, not listed, were there before.\nFix"),
             "{text}"
         );
     }

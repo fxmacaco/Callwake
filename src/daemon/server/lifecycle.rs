@@ -12,6 +12,7 @@ use super::pool::retire_sessions;
 use super::session::{SessionKey, WorkspaceSession};
 use super::{lock, DaemonConfig, DaemonState, MAX_MEMORY_ENV_VAR};
 use crate::daemon::logger::FileLogger;
+use crate::daemon::root::Language;
 use crate::error::{Result, ServerExit};
 use crate::ipc::ipc_endpoint_display;
 use crate::ipc::processes::ProcessTable;
@@ -67,12 +68,20 @@ impl DaemonState {
             let Some(rss) = rss else {
                 continue;
             };
-            if rss > self.config.max_child_rss_bytes && self.remove_unused_session(&key, &session) {
+            // The one for Kotlin is a whole development environment, which has 2 GiB for its objects
+            // alone and keeps Gradle running.
+            let factor = if key.language == Language::Kotlin {
+                2
+            } else {
+                1
+            };
+            let limit = factor * self.config.max_child_rss_bytes;
+            if rss > limit && self.remove_unused_session(&key, &session) {
                 let reason = format!(
                     "memory of the processes below PID {} ({} MB) exceeded limit ({} MB)",
                     session.client.processes().root(),
                     rss / MB,
-                    self.config.max_child_rss_bytes / MB
+                    limit / MB
                 );
                 evicted.push((key, session, reason));
             } else {
