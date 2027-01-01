@@ -658,7 +658,10 @@ async fn has_changed(
 ) -> bool {
     let session: &WorkspaceSession = &document.session;
     let documents = session.documents.lock().await;
-    if session.is_config_outdated() || session.has_other_packages() {
+    if session.is_config_outdated()
+        || session.has_other_packages()
+        || session.has_other_options(&document.path)
+    {
         return true;
     }
     // Another request may have sent an edit in the meantime, so that nothing is unsent.

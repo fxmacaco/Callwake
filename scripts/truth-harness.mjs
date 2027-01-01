@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 // Compares what `callwake check` and `callwake hook` say about broken code with the verdict of the
-// compilers: `cargo check`, `tsc`, `pyright` and, if asked for, `go build`, `dotnet build` and
-// Gradle. Looks for false cleans, which are answers that report no error although the compiler
-// rejects the code.
+// compilers: `cargo check`, `tsc`, `pyright` and, if asked for, `go build`, `dotnet build`,
+// Gradle and `clang++` or `g++`. Looks for false cleans, which are answers that report no error
+// although the compiler rejects the code.
 //
 //   cargo build --release --locked
 //   node scripts/truth-harness.mjs [--bin <callwake>]
-//        [--only rust,typescript,python,go,csharp,java,kotlin] [--runs 300] [--workers 3]
-//        [--suite cases,regressions] [--rounds 20] [--match <part of the name of regressions>]
+//        [--only rust,typescript,python,go,csharp,java,kotlin,cpp] [--runs 300]
+//        [--workers 3] [--suite cases,regressions] [--rounds 20] [--match <part of the name of regressions>]
 //        [--path <dir with servers and compilers>]... [--json <file>]
 //        [--typescript-server vtsls|tsc|typescript-language-server]
 //
@@ -473,7 +473,52 @@ const GO = {
   },
 };
 
-const ECOSYSTEMS = { rust: RUST, typescript: TYPESCRIPT, python: PYTHON, go: GO, csharp: CSHARP, java: JAVA, kotlin: KOTLIN };
+const CPP_HEADER = "#pragma once\n\n// Adds the tax to a net price.\nint total(int net);\n\n// Holds net prices.\nclass Cart {\n public:\n  void add(int net);\n  int sum() const;\n\n private:\n  int count_ = 0;\n  int items_[16] = {};\n};\n";
+const CPP_USER = '#include "cart.h"\n\nint total(int net) { return net + net / 5; }\n\nvoid Cart::add(int net) { items_[count_++] = net; }\n\nint Cart::sum() const {\n  int sum = 0;\n  for (int i = 0; i < count_; ++i) sum += total(items_[i]);\n  return sum;\n}\n';
+const CPP_MAIN = "app/main.cpp";
+const cpp = (body) => ({ "core/cart.cpp": `${CPP_USER}\n${body}\n` });
+const CPP = {
+  tools: { "c++": find("clang++") ?? find("g++"), clangd: find("clangd") },
+  base: {
+    // The header does not say by its name that it is C++.
+    "compile_flags.txt": "-std=c++17\n-Icore\n",
+    "core/cart.h": CPP_HEADER,
+    "core/cart.cpp": CPP_USER,
+    [CPP_MAIN]: '#include "cart.h"\n\nint main() {\n  Cart cart;\n  cart.add(100);\n  return cart.sum() == total(100) ? 0 : 1;\n}\n',
+  },
+  target: "core/cart.cpp",
+  hint: "\nstatic int elsewhere() { return 0; }\n",
+  cases: [
+    { name: "undefined name", files: cpp("int a() { return missing; }") },
+    { name: "mismatched types", files: cpp('int a() { return "text"; }') },
+    { name: "missing argument", files: cpp("int a = total();") },
+    { name: "private member", files: cpp("int a(const Cart &cart) { return cart.count_; }") },
+    { name: "assignment to a constant", files: cpp("void a() {\n  const int b = 1;\n  b = 2;\n}") },
+    { name: "error in a template", files: cpp("template <typename T>\nint a(T b) { return b.missing(); }\nint c = a(1);") },
+    { name: "unknown header", files: { "core/cart.cpp": `#include "nowhere.h"\n${CPP_USER}` } },
+    { name: "syntax error", files: cpp("int a( { return 1; }") },
+    { name: "definition differs from header", files: { "core/cart.h": CPP_HEADER.replace("void add(int net)", "void add(int net, int tax)") } },
+    { name: "header in other directory changed", files: { "core/cart.h": CPP_HEADER.replace("sum() const", "sum(int tax) const") }, target: CPP_MAIN },
+    { name: "header deleted", files: { "core/cart.h": null }, target: CPP_MAIN },
+    { name: "new header, user asked", files: { "core/fee.h": "#pragma once\nint fee(int net, int tax);\n", "core/cart.cpp": `#include "fee.h"\n${CPP_USER}\nint a = fee(1);\n` } },
+    { name: "error in the header itself", files: { "core/cart.h": CPP_HEADER.replace("int count_ = 0", 'int count_ = "0"') }, target: "core/cart.h" },
+    { name: "options changed", files: { "compile_flags.txt": "-std=c++17\n-Icore\n-Dadd=put\n-DCart=\n" } },
+    { name: "options changed, header asked", files: { "compile_flags.txt": "-std=c++17\n-Icore\n-Dint=\n" }, target: "core/cart.h" },
+    { name: "error in one file, directory", files: cpp('int a() { return "text"; }'), target: "core", directory: true },
+    { name: "header changed, directory", files: { "core/cart.h": CPP_HEADER.replace("int total(int net)", "int total(int net, int tax)") }, target: "app", directory: true },
+    { name: "callee renamed, dependents asked", files: { "core/cart.h": CPP_HEADER.replace("sum()", "amount()"), "core/cart.cpp": CPP_USER.replace("Cart::sum()", "Cart::amount()") }, target: "core/cart.h", dependents: true },
+  ],
+  async compile(dir, env) {
+    const sources = ["core/cart.cpp", CPP_MAIN];
+    const options = fs.readFileSync(path.join(dir, "compile_flags.txt"), "utf8").split("\n").filter(Boolean);
+    const runs = sources.map((file) => exec(this.tools["c++"], [...options, "-fsyntax-only", file], { cwd: dir, env }));
+    const done = await Promise.all(runs);
+    const errors = done.flatMap(({ stderr }) => [...stderr.matchAll(/^(\S+):\d+:\d+: (?:fatal )?error: (.+)$/gm)]);
+    return { rejected: done.some(({ code }) => code !== 0), errors: errors.map(([, file, message]) => ({ file: file.replaceAll("\\", "/"), code: null, message })) };
+  },
+};
+
+const ECOSYSTEMS = { rust: RUST, typescript: TYPESCRIPT, python: PYTHON, go: GO, csharp: CSHARP, java: JAVA, kotlin: KOTLIN, cpp: CPP };
 
 // --- Asking callwake ------------------------------------------------------------------------------
 
@@ -783,9 +828,9 @@ const REGRESSIONS = [
   { ecosystem: "typescript", name: "closed dependency", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./rates") }, broken: { "src/rates.ts": TS_RATE.broken }, target: "src/user.ts" },
   { ecosystem: "typescript", name: "closed dependency below a folder named build", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/build/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./build/rates") }, broken: { "src/build/rates.ts": TS_RATE.broken }, target: "src/user.ts" },
   { ecosystem: "typescript", name: "closed dependency below a folder named dist", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/dist/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./dist/rates") }, broken: { "src/dist/rates.ts": TS_RATE.broken }, target: "src/user.ts" },
-  { ecosystem: "python", name: "same size and time, file itself", base: { ...withoutSources(PYTHON, ".py"), "rates.py": "rate: int = 12345\n" }, broken: { "rates.py": 'rate: int = "123"\n' }, target: "rates.py", frozen: true },
-  { ecosystem: "python", name: "same size and time, open dependency", base: { ...withoutSources(PYTHON, ".py"), "rates.py": PY_RATE.fine, "user.py": PY_RATE_USER }, broken: { "rates.py": PY_RATE.broken }, target: "user.py", warm: ["rates.py"], frozen: true },
-  { ecosystem: "python", name: "same size and time, closed dependency", base: { ...withoutSources(PYTHON, ".py"), "rates.py": PY_RATE.fine, "user.py": PY_RATE_USER }, broken: { "rates.py": PY_RATE.broken }, target: "user.py", frozen: true },
+  { ecosystem: "python", name: "same size and time, file itself", base: { ...withoutSources(PYTHON, ".py"), "src/rates.py": "rate: int = 12345\n" }, broken: { "src/rates.py": 'rate: int = "123"\n' }, target: "src/rates.py", frozen: true },
+  { ecosystem: "python", name: "same size and time, open dependency", base: { ...withoutSources(PYTHON, ".py"), "src/rates.py": PY_RATE.fine, "src/user.py": PY_RATE_USER }, broken: { "src/rates.py": PY_RATE.broken }, target: "src/user.py", warm: ["src/rates.py"], frozen: true },
+  { ecosystem: "python", name: "same size and time, closed dependency", base: { ...withoutSources(PYTHON, ".py"), "src/rates.py": PY_RATE.fine, "src/user.py": PY_RATE_USER }, broken: { "src/rates.py": PY_RATE.broken }, target: "src/user.py", frozen: true },
 ];
 
 async function runRegression(regression, index, temp) {

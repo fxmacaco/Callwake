@@ -45,7 +45,11 @@ impl DaemonState {
     ) -> Result<(SessionLease, PathBuf)> {
         let (file, project) = self.locate_file(file, workspace_root).await?;
         let key = self.session_key(project, client).await?;
-        let session = self.acquire_session(&key, client).await?;
+        let mut session = self.acquire_session(&key, client).await?;
+        if session.has_other_options(&file) {
+            session = self.acquire_session(&key, client).await?;
+            session.has_other_options(&file);
+        }
         Ok((session, file))
     }
 

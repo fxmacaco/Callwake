@@ -34,6 +34,7 @@ Callwake now speaks up at the right moment: it offers an outline before a huge f
 - The modules of a Gradle or Maven build share one server, and so do C# projects that refer to each other without a solution. Each used to have one of its own, which did not notice changes in the others.
 - `jdtls` 1.64 needs Java 25. `callwake setup` and `doctor` now ask for the version that the installed `jdtls` needs.
 - Servers for C# also start if .NET comes from Homebrew or the install script of Microsoft and `DOTNET_ROOT` is not set.
+- The install scripts find the latest release without the API of GitHub, which only answers 60 times per hour and network.
 - If a language server cannot start, the reason includes what it has said itself.
 
 ### Fixed
@@ -42,6 +43,8 @@ Callwake now speaks up at the right moment: it offers an outline before a huge f
 - The first check of a Java file after another one was changed could still be about the old code.
 - Changes of files outside of a project that it uses could go unnoticed: C and C++ headers, libraries in `extraPaths` of Pyright, and modules in the same `go.work`.
 - A new, changed or deleted Python library in the project only counted after five seconds, or not at all. A check of a library after one of a file that imports it waited for 15 seconds and found nothing.
+- With `compile_flags.txt`, a `.h` file of a C++ project was taken for C, and had an error that no compiler reports.
+- After a change of `compile_commands.json`, `compile_flags.txt` or `.clangd`, checks still used the old options for some seconds.
 - A Go file that was deleted and restored could be reported as missing until the server was restarted, and checks were often `partial` after a file was added.
 - The type in `static Cart total()` was taken for a definition of `Cart`.
 

@@ -32,12 +32,14 @@ download() {
   fi
 }
 
-fetch_text() {
+# Prints the address that the given one leads to.
+final_url() {
   url="$1"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -H "User-Agent: callwake-installer" "$url"
+    curl -fsSLI -H "User-Agent: callwake-installer" -o /dev/null -w '%{url_effective}' "$url"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q -U "callwake-installer" -O - "$url"
+    wget -S --spider -U "callwake-installer" "$url" 2>&1 \
+      | tr -d '\r' | sed -n 's/^ *[Ll]ocation: *\([^ ]*\).*/\1/p' | tail -n 1
   else
     err "either 'curl' or 'wget' is required to query GitHub Releases"
   fi
@@ -78,10 +80,13 @@ resolve_version() {
     return
   fi
 
-  api_url="https://api.github.com/repos/${REPO}/releases/latest"
-  tag="$(fetch_text "$api_url" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
-  [ -n "$tag" ] || err "failed to determine latest callwake release tag from $api_url"
-  printf '%s' "$tag"
+  # The API of GitHub would tell as well, but only answers 60 times per hour and network.
+  latest_url="https://github.com/${REPO}/releases/latest"
+  release_url="$(final_url "$latest_url")" || release_url=""
+  case "$release_url" in
+    */releases/tag/v*) printf '%s' "${release_url##*/}" ;;
+    *) err "failed to determine latest callwake release tag from $latest_url" ;;
+  esac
 }
 
 compute_sha256() {

@@ -92,7 +92,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
-        only: ["rust,typescript", "python,go", csharp, kotlin, java]
+        only: ["rust,typescript", "python,go", csharp, kotlin, java, cpp]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -105,8 +105,13 @@ jobs:
           rustup component add rust-analyzer
           npm install --prefix "$RUNNER_TEMP/npm" typescript@6 typescript-language-server pyright
           echo "$RUNNER_TEMP/npm/node_modules/.bin" >> "$GITHUB_PATH"
+          command -v go || brew install --quiet go
           GOBIN="$RUNNER_TEMP/go" go install golang.org/x/tools/gopls@v0.25.0
           echo "$RUNNER_TEMP/go" >> "$GITHUB_PATH"; go version
+      - name: Install the server for C++
+        if: matrix.only == 'cpp'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get install -y -q clangd; else dirname "$(xcrun --find clangd)" >> "$GITHUB_PATH"; fi
       - name: Install the server for Java
         if: matrix.only == 'java'
         run: |

@@ -444,23 +444,24 @@ mod tests {
     #[test]
     fn a_recent_java_is_found() {
         let tmp = tempfile::tempdir().unwrap();
-        let [old, recent, newest] = ["jdk8", "jdk21", "jdk25"].map(|name| tmp.path().join(name));
+        // No system has the newest one, which would be found as well.
+        let [old, recent, newest] = ["jdk8", "jdk21", "jdk99"].map(|name| tmp.path().join(name));
         java_home(&old, "1.8.0_442");
         let recent_java = java_home(&recent, "21.0.4");
         assert_eq!(java_version(&old), Some(8));
 
         let both = server(tmp.path(), &[&old, &recent]);
         assert_eq!(find_java(&both, 21), Some((recent_java.clone(), 21)));
-        assert_eq!(find_java(&both, 25), None);
+        assert_eq!(find_java(&both, 99), None);
         // Next to one that is too old.
         let only_old = server(tmp.path(), &[&old]);
-        let newest_java = java_home(&newest, "25.0.1");
-        assert_eq!(find_java(&only_old, 21), Some((newest_java.clone(), 25)));
+        let newest_java = java_home(&newest, "99.0.1");
+        assert_eq!(find_java(&only_old, 21), Some((newest_java.clone(), 99)));
         // The one of the user is recent, but not enough for this server.
-        assert_eq!(find_java(&both, 25), Some((newest_java.clone(), 25)));
+        assert_eq!(find_java(&both, 99), Some((newest_java.clone(), 99)));
         let mut with_home = both;
         with_home.environment = vec![("JAVA_HOME".into(), newest.into())];
-        assert_eq!(find_java(&with_home, 21), Some((newest_java, 25)));
+        assert_eq!(find_java(&with_home, 21), Some((newest_java, 99)));
     }
 
     #[test]

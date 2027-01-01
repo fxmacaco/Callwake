@@ -28,6 +28,7 @@ use crate::daemon::sync::{
 use crate::environment::ClientEnv;
 use crate::error::{CallwakeError, DaemonError, Result};
 use crate::ipc::IpcRequest;
+use crate::lsp::clangd::KnownOptions;
 use crate::lsp::client::{ClientUse, LspClient};
 use crate::lsp::csharp::{self, Effect};
 use crate::lsp::python::{self, Sources};
@@ -116,6 +117,8 @@ pub(super) struct WorkspaceSession {
     config_outdated: AtomicBool,
     /// The Go files that a server was told are gone.
     gone: Mutex<HashSet<PathBuf>>,
+    /// What a server for C and C++ knows about how to compile the files.
+    options: Mutex<KnownOptions>,
 }
 
 /// Use of a session by one request. The session is not evicted until all of them are dropped.
@@ -442,18 +445,16 @@ impl WorkspaceSession {
 
     /// Returns true if the server may work with an old configuration for as long as it runs. For C#,
     /// see [`Effect::Restart`]. A server for Python may not notice that a library is there or gone,
-    /// see also [`Self::is_silent_library`], and one for Go that a file is back.
+    /// see also [`Self::is_silent_library`], and one for Go that a file is back. For C and C++, see
+    /// [`Self::has_other_options`].
     ///
     /// `tsserver` reads a file that `tsconfig.json` extends before it starts to watch it, and caches what
     /// it read even if projects are loaded again. If both files are written at the same time, it
     /// may keep an unfinished version, and says nothing about options that are missing or wrong.
     pub(super) fn is_config_outdated(&self) -> bool {
         let language = self.client.language();
-        if matches!(language, Language::CSharp | Language::Python | Language::Go) {
-            return self.config_outdated.load(Ordering::SeqCst);
-        }
         if !matches!(language, Language::TypeScript | Language::JavaScript) {
-            return false;
+            return self.config_outdated.load(Ordering::SeqCst);
         }
         let is_pending = |watcher: &WorkspaceWatcher| {
             let changes = watcher.relevant_changes(language);
@@ -477,6 +478,19 @@ impl WorkspaceSession {
         }
         self.has_other_packages()
             .then_some("packages were installed or removed")
+    }
+
+    /// Returns true if a server for C and C++ may use old options to compile the file at `path`. The
+    /// session is replaced in that case.
+    pub(super) fn has_other_options(&self, path: &Path) -> bool {
+        if !matches!(self.client.language(), Language::C | Language::Cpp) {
+            return false;
+        }
+        let changed = lock(&self.options).have_changed(path);
+        if changed {
+            self.config_outdated.store(true, Ordering::SeqCst);
+        }
+        changed
     }
 
     /// Returns true if packages were installed or removed since the server was started.
@@ -680,6 +694,7 @@ impl DaemonState {
             config_changed_at: Mutex::new(None),
             config_outdated: AtomicBool::new(false),
             gone: Mutex::default(),
+            options: Mutex::default(),
             documents: AsyncMutex::new(DocumentSyncState::with_max_open(
                 self.config.max_open_documents,
             )),

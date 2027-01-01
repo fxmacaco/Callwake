@@ -32,13 +32,16 @@ function Get-CallwakeVersion {
         return "v$v"
     }
 
-    $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+    # The API of GitHub would tell as well, but only answers 60 times per hour and network.
+    $latestUrl = "https://github.com/$Repo/releases/latest"
     $headers = @{ 'User-Agent' = 'callwake-installer' }
-    $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers
-    if (-not $release.tag_name) {
-        throw "Failed to determine latest callwake release tag from $apiUrl"
+    $response = (Invoke-WebRequest -Uri $latestUrl -Headers $headers -Method Head -UseBasicParsing).BaseResponse
+    # Windows PowerShell and PowerShell 7 keep the address that this has led to in different places.
+    $releaseUrl = if ($response.ResponseUri) { $response.ResponseUri } else { $response.RequestMessage.RequestUri }
+    if ("$releaseUrl" -notmatch '/releases/tag/(v[^/]+)$') {
+        throw "Failed to determine latest callwake release tag from $latestUrl"
     }
-    return [string]$release.tag_name
+    return $Matches[1]
 }
 
 function Add-ToUserPath {
