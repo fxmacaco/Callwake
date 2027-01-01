@@ -420,8 +420,10 @@ struct PendingChanges {
 struct NetChange {
     /// The first event was a creation, so the path is new since the last drain.
     is_new: bool,
-    /// The latest event was a deletion.
+    /// The latest event was a deletion, or there was nothing at the path when it was looked at.
     is_gone: bool,
+    /// The latest event was a deletion.
+    is_end_reported: bool,
 }
 
 impl NetChange {
@@ -452,16 +454,35 @@ impl PendingChanges {
         let is_gone = change_type == FileChangeType::Deleted;
         if let Some(change) = self.by_path.get_mut(&path) {
             change.is_gone = is_gone;
+            change.is_end_reported = is_gone;
         } else if self.by_path.len() < self.capacity {
-            let is_new = change_type == FileChangeType::Created;
-            self.by_path.insert(path, NetChange { is_new, is_gone });
+            let change = NetChange {
+                is_new: change_type == FileChangeType::Created,
+                is_gone,
+                is_end_reported: is_gone,
+            };
+            self.by_path.insert(path, change);
         } else {
             self.overflow();
         }
     }
 
+    /// Like [`Self::record`] for a path that there is nothing at anymore, although its end was not
+    /// reported, or was before. Nobody may hear of it again, so the disk has the last word.
+    fn record_missing(&mut self, path: PathBuf, change_type: FileChangeType) {
+        self.record(path.clone(), change_type);
+        if let Some(change) = self.by_path.get_mut(&path) {
+            change.is_gone = true;
+        }
+    }
+
     fn is_gone(&self, path: &Path) -> bool {
         self.by_path.get(path).is_some_and(|change| change.is_gone)
+    }
+
+    fn is_end_reported(&self, path: &Path) -> bool {
+        let change = self.by_path.get(path);
+        change.is_some_and(|change| change.is_end_reported)
     }
 
     /// Records that some changes are not known.
@@ -525,11 +546,16 @@ impl ChangeRecorder {
             DirectoryChange::Created(path) => self.on_created(path, false),
             DirectoryChange::FileCreated(path) => self.on_created(path, true),
             DirectoryChange::Changed(path) => {
-                if !self.is_foreign(&path)
-                    && !is_output(&self.root, &path)
-                    && !self.is_known_to_be_gone(&path)
-                {
-                    lock(&self.pending).record(path, FileChangeType::Changed);
+                if self.is_foreign(&path) || is_output(&self.root, &path) {
+                    return;
+                }
+                let is_missing = is_missing(&path);
+                let mut pending = lock(&self.pending);
+                if !is_missing {
+                    pending.record(path, FileChangeType::Changed);
+                // macOS sums up what happened to a file, and says last that it was modified.
+                } else if self.last_gone.as_ref() != Some(&path) && !pending.is_gone(&path) {
+                    pending.record_missing(path, FileChangeType::Changed);
                 }
             }
             DirectoryChange::Gone(path) => self.on_gone(path, false),
@@ -572,28 +598,28 @@ impl ChangeRecorder {
             // Gone again, maybe with the directory it is in. The end of that will be reported, but
             // not that of the file.
             Err(_) => {
-                let mut listing = lock(&self.listing);
-                if listing.is_in_ignored(&path) {
+                if lock(&self.listing).is_in_ignored(&path) {
                     return;
                 }
-                if is_output(&self.root, &path) {
+                let is_below_gone = self.is_below_gone(&path);
+                let mut listing = lock(&self.listing);
+                if is_below_gone {
+                    // Adding it would bring back the directory as one that is not fully known.
+                } else if is_output(&self.root, &path) {
                     listing.add_unseen_dir(&path, is_file || is_complete);
                 } else {
                     listing.add_unseen(&path, is_file || is_complete);
                 }
             }
         }
-        if !is_output(&self.root, &path) {
+        if is_output(&self.root, &path) {
+            return;
+        }
+        if is_missing(&path) {
+            lock(&self.pending).record_missing(path, FileChangeType::Created);
+        } else {
             lock(&self.pending).record(path, FileChangeType::Created);
         }
-    }
-
-    /// Returns true if the end of `path` was reported and nothing took its place. macOS sums up
-    /// what happened to a file, and says last that it was modified.
-    fn is_known_to_be_gone(&self, path: &Path) -> bool {
-        let is_reported =
-            self.last_gone.as_deref() == Some(path) || lock(&self.pending).is_gone(path);
-        is_reported && fs::symlink_metadata(path).is_err()
     }
 
     fn on_gone(&mut self, path: PathBuf, is_file: bool) {
@@ -606,6 +632,7 @@ impl ChangeRecorder {
             lock(&self.listing).remove(&path)
         };
         let is_repeated = self.last_gone.as_ref() == Some(&path);
+        let is_below_gone = gone == Gone::Unheard && self.is_below_gone(&path);
         self.last_gone = Some(path.clone());
         let mut pending = lock(&self.pending);
         match gone {
@@ -616,12 +643,22 @@ impl ChangeRecorder {
                 }
             }
             // Some platforms report the end of a directory twice.
-            Gone::Unknown if is_repeated || pending.is_gone(&path) => {}
-            Gone::Unknown => pending.overflow(),
+            Gone::Unheard if is_repeated || is_below_gone || pending.is_end_reported(&path) => {}
+            Gone::Unheard | Gone::Unknown => pending.overflow(),
         }
         if !is_output(&self.root, &path) {
             pending.record(path, FileChangeType::Deleted);
         }
+    }
+
+    /// Returns true if the directory that contained `path` is gone as well and nothing is known of
+    /// it. Then the end of that one decides, which was reported before, as macOS sometimes does, or
+    /// will be.
+    fn is_below_gone(&self, path: &Path) -> bool {
+        path.parent().is_some_and(|dir| {
+            let is_known = lock(&self.listing).has_dir(dir);
+            !is_known && is_missing(dir)
+        })
     }
 
     /// Returns true for what belongs to dependencies, tools or another worktree.
@@ -650,6 +687,14 @@ impl ChangeRecorder {
             is_worktree
         })
     }
+}
+
+/// Returns true if there is nothing at `path`, and false if that cannot be told.
+fn is_missing(path: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+
+    let found = fs::symlink_metadata(path);
+    found.is_err_and(|err| matches!(err.kind(), NotFound | NotADirectory))
 }
 
 /// Identifies a directory independently of its name.
@@ -771,7 +816,8 @@ pub struct WorkspaceWatcher {
 
 /// A directory of its own that is watched together with the workspace. The operating system reports
 /// changes in order, so once it has reported a file in there, everything that was changed before that
-/// file was created is known. On macOS, this can take a tenth of a second and more.
+/// file was created is known. On macOS, this can take a tenth of a second and more, and changes that
+/// it reports together may be in another order. A check looks for changes again before it answers.
 #[cfg(unix)]
 struct Marks {
     dir: PathBuf,
@@ -1141,6 +1187,22 @@ mod tests {
         seen
     }
 
+    /// Writes the file `last` and collects all changes until then.
+    fn changes_before(
+        watcher: &WorkspaceWatcher,
+        last: &Path,
+    ) -> BTreeMap<PathBuf, FileChangeType> {
+        fs::write(last, "").unwrap();
+        let mut changes = changes_until(watcher, |changes| {
+            changes.contains_key(last) || watcher.overflowed()
+        });
+        // macOS may name it first among those that it reports together.
+        std::thread::sleep(Duration::from_millis(25));
+        let others = watcher.drain_pending().into_iter();
+        changes.extend(others.map(|event| (event.path, event.change_type)));
+        changes
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn all_changes_so_far_are_known_after_catching_up() {
@@ -1260,12 +1322,7 @@ mod tests {
         }
         let watcher = WorkspaceWatcher::watch(&root).unwrap();
         act(&root, elsewhere.path());
-        // Reported after everything else.
-        let last = root.join("last.py");
-        fs::write(&last, "").unwrap();
-        let changes = changes_until(&watcher, |changes| {
-            changes.contains_key(&last) || watcher.overflowed()
-        });
+        let changes = changes_before(&watcher, &root.join("last.py"));
         if watcher.overflowed() {
             return Vec::new();
         }
@@ -1420,6 +1477,129 @@ mod tests {
                 assert!(!pending.overflowed, "{case}");
                 assert!(pending.is_gone(&file), "{case}: {:?}", pending.by_path);
             }
+        }
+    }
+
+    /// macOS may report the end of a directory before what had happened in it until then, and the
+    /// server may be told at any time in between.
+    #[test]
+    fn files_that_are_gone_stay_deleted_in_whatever_order_that_is_reported() {
+        use DirectoryChange::{Changed, Created, FileCreated, Gone};
+        type Report = fn(&Path) -> DirectoryChange;
+        let reports: [Report; 5] = [
+            |lib| Created(lib.to_path_buf()),
+            |lib| Created(lib.join("deep")),
+            |lib| FileCreated(lib.join("deep/a.py")),
+            |lib| Changed(lib.join("deep/a.py")),
+            |lib| Gone(lib.to_path_buf()),
+        ];
+        let mut orders = vec![Vec::new()];
+        for _ in &reports {
+            let longer = |order: Vec<usize>| {
+                let left: Vec<_> = (0..reports.len())
+                    .filter(|next| !order.contains(next))
+                    .collect();
+                left.into_iter()
+                    .map(move |next| [order.as_slice(), &[next]].concat())
+            };
+            orders = orders.into_iter().flat_map(longer).collect();
+        }
+        assert_eq!(orders.len(), 120);
+        let mut wrong = Vec::new();
+        for existing in [true, false] {
+            for (order, told_after) in orders
+                .iter()
+                .flat_map(|order| (0..reports.len()).map(move |told_after| (order, told_after)))
+            {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = fs::canonicalize(tmp.path()).unwrap();
+                let (lib, file) = (root.join("lib"), root.join("lib/deep/a.py"));
+                if existing {
+                    fs::create_dir_all(lib.join("deep")).unwrap();
+                    fs::write(&file, "").unwrap();
+                }
+                let mut recorder = recorder(&root);
+                let _ = fs::remove_dir_all(&lib);
+                let mut told = None;
+                for (number, report) in order.iter().enumerate() {
+                    recorder.on_change(reports[*report](&lib));
+                    if number == told_after || number + 1 == order.len() {
+                        let mut pending = lock(&recorder.pending);
+                        let changes = std::mem::take(&mut pending.by_path);
+                        told = changes
+                            .get(&file)
+                            .map(|change| change.change_type())
+                            .or(told);
+                    }
+                }
+                let is_unknown = lock(&recorder.pending).overflowed;
+                if !is_unknown && told != Some(FileChangeType::Deleted) {
+                    wrong.push((existing, order, told_after, told));
+                }
+            }
+        }
+        let first = wrong.first();
+        assert!(wrong.is_empty(), "{} wrong, first {first:?}", wrong.len());
+    }
+
+    /// macOS reports all that happened to a path at once, but not always the paths in order, and
+    /// what is new sometimes twice. A server that had to start over each time would be slow.
+    #[test]
+    fn directories_that_are_gone_are_known_in_whatever_order_that_is_reported() {
+        use DirectoryChange::{Changed, Created, FileCreated, FileGone, Gone};
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for case in 0..96 {
+            let [is_deleted, is_new, is_told, is_twice] = [1, 2, 4, 8].map(|bit| case & bit != 0);
+            if is_twice && !is_new {
+                continue;
+            }
+            let order = orders[case / 16];
+            let tmp = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(tmp.path()).unwrap();
+            let [lib, deep, file] = ["lib", "lib/deep", "lib/deep/a.py"].map(|it| root.join(it));
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(&file, "").unwrap();
+            let mut recorder = recorder(&root);
+            fs::remove_dir_all(&lib).unwrap();
+            let mut told = BTreeMap::new();
+            for path in order
+                .into_iter()
+                .chain(order.into_iter().filter(|_| is_twice))
+            {
+                let reports = match path {
+                    0 => vec![(is_new, Created(lib.clone())), (true, Gone(lib.clone()))],
+                    1 => vec![
+                        (is_new, Created(deep.clone())),
+                        (is_deleted, Gone(deep.clone())),
+                    ],
+                    _ => vec![
+                        (is_new, FileCreated(file.clone())),
+                        (is_deleted, FileGone(file.clone())),
+                        (true, Changed(file.clone())),
+                    ],
+                };
+                for (_, report) in reports.into_iter().filter(|(happened, _)| *happened) {
+                    recorder.on_change(report);
+                    if is_told {
+                        let mut pending = lock(&recorder.pending);
+                        told.extend(std::mem::take(&mut pending.by_path));
+                    }
+                }
+            }
+            let case = format!(
+                "{order:?}, deleted {is_deleted}, new {is_new}, told {is_told}, twice {is_twice}"
+            );
+            let mut pending = lock(&recorder.pending);
+            assert!(!pending.overflowed, "{case}");
+            told.extend(std::mem::take(&mut pending.by_path));
+            assert!(told[&file].is_gone, "{case}");
         }
     }
 
@@ -1651,9 +1831,7 @@ mod tests {
         for dir in ["old", "dist", "trees"] {
             fs::remove_dir_all(root.join(dir)).unwrap();
         }
-        let last = root.join("last.py");
-        fs::write(&last, "").unwrap();
-        let changes = changes_until(&watcher, |changes| changes.contains_key(&last));
+        let changes = changes_before(&watcher, &root.join("last.py"));
         assert!(!watcher.overflowed());
         let deleted = |path: &str| changes.get(&root.join(path)) == Some(&FileChangeType::Deleted);
         assert!(deleted("old/deep/index.js"));

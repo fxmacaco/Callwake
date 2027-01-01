@@ -23,6 +23,8 @@ pub(crate) enum Gone {
     Ignored,
     /// There may have been anything below it.
     Unknown,
+    /// Like `Unknown`, and nothing was known of the path itself either.
+    Unheard,
 }
 
 #[derive(Debug, Default)]
@@ -80,6 +82,11 @@ impl Listing {
         contents.is_listed &= is_complete;
     }
 
+    /// Returns true if `path` is a directory of which at least something is known.
+    pub fn has_dir(&self, path: &Path) -> bool {
+        self.dirs.contains_key(path)
+    }
+
     /// Records that every entry of the directory was added.
     pub fn mark_listed(&mut self, dir: &Path) {
         self.dirs.entry(dir.to_path_buf()).or_default().is_listed = true;
@@ -105,7 +112,8 @@ impl Listing {
             return match entry {
                 Some(Entry::File | Entry::Ignored) => Gone::Known(Vec::new()),
                 None if self.is_in_ignored(path) => Gone::Ignored,
-                Some(Entry::Link) | None => Gone::Unknown,
+                Some(Entry::Link) => Gone::Unknown,
+                None => Gone::Unheard,
             };
         }
         let mut files = Vec::new();
@@ -134,7 +142,7 @@ impl Listing {
     pub fn remove_file(&mut self, path: &Path) -> Gone {
         let is_link = self.entry(path) == Some(Entry::Link);
         match self.remove(path) {
-            Gone::Unknown if !is_link => Gone::Known(Vec::new()),
+            Gone::Unknown | Gone::Unheard if !is_link => Gone::Known(Vec::new()),
             gone => gone,
         }
     }
@@ -188,7 +196,7 @@ mod tests {
         assert_eq!(gone(&mut listing, "r/lib/b.py"), Gone::Known(Vec::new()));
         let files = ["r/lib/a.py", "r/lib/deep/c.py"].map(PathBuf::from);
         assert_eq!(gone(&mut listing, "r/lib"), Gone::Known(files.into()));
-        assert_eq!(gone(&mut listing, "r/lib"), Gone::Unknown);
+        assert_eq!(gone(&mut listing, "r/lib"), Gone::Unheard);
         assert_eq!(listing.len(), 3);
         listing.remove(Path::new("r"));
         assert_eq!(listing.len(), 0);
@@ -205,14 +213,15 @@ mod tests {
             ],
         );
         listing.add_dir(Path::new("r/partial/unread"));
-        for path in ["r/linked", "r/link", "r/partial", "r/anything"] {
+        for path in ["r/linked", "r/link", "r/partial"] {
             assert_eq!(listing.remove(Path::new(path)), Gone::Unknown, "{path}");
+            assert_eq!(listing.remove(Path::new(path)), Gone::Unheard, "{path}");
         }
         let nested = Path::new("r/feature/src/a.py");
         assert_eq!(listing.remove(nested), Gone::Ignored);
         // It may be used for something else later.
         listing.add_dir(Path::new("r/feature"));
-        assert_eq!(listing.remove(nested), Gone::Unknown);
+        assert_eq!(listing.remove(nested), Gone::Unheard);
     }
 
     #[test]

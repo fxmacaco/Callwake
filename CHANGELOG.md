@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS, a directory that was created and moved away at once could leave its files behind for the language server, which was told last that they had been created or changed. What is on the disk now decides, in whatever order the system reports it.
+- If macOS reported the end of a directory before that of the directories in it, the language server was started again for no reason, and the next check took longer.
+
 ## [1.2.0] - 2027-01-01
 
 Callwake now speaks up at the right moment: it offers an outline before a huge file is read, and only holds Claude Code back for errors that it has caused. It describes a project in a page, adds missing imports, takes changes back, finds files and libraries that nothing uses, and learns C# and Kotlin. The list of MCP tools has not become longer. Its answers were compared with the compilers of eight languages, which has shown most of the mistakes that are corrected below.
