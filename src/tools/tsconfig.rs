@@ -83,7 +83,7 @@ fn secondary_configs(dir: &Path, workspace_root: &Path) -> Vec<String> {
 }
 
 /// Parses JSON that may contain comments, trailing commas and a byte order mark.
-fn parse_jsonc(text: &str) -> Option<Value> {
+pub(crate) fn parse_jsonc(text: &str) -> Option<Value> {
     let mut json = String::with_capacity(text.len());
     // Position of a comma in `json` that nothing but space has followed so far.
     let mut comma = None;

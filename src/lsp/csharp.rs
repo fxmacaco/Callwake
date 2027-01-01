@@ -7,8 +7,22 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::daemon::registry::{find_executable_in_dir, ResolvedServer};
 use crate::daemon::root::find_manifest;
 use crate::daemon::sync::FileChangeType;
+use crate::lsp::uri::display_path;
+
+/// The variable with the directory of .NET for programs that need it.
+pub const ROOT_ENV: &str = "DOTNET_ROOT";
+
+/// Where the launchers of .NET tools look for it on their own.
+const DEFAULT_ROOTS: &[&str] = if cfg!(windows) {
+    &["C:\\Program Files\\dotnet"]
+} else if cfg!(target_os = "macos") {
+    &["/usr/local/share/dotnet"]
+} else {
+    &["/usr/share/dotnet", "/usr/lib/dotnet", "/usr/lib64/dotnet"]
+};
 
 /// What the server has to do about a changed file to know it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +33,33 @@ pub enum Effect {
     Reload(PathBuf),
     /// Start anew, because it does not notice this.
     Restart,
+}
+
+/// Returns the directory of .NET if `server`, which is a tool of .NET, would not find it on its own.
+/// Homebrew and the install script of Microsoft do not use the default place, and both leave it to
+/// the user to set [`ROOT_ENV`].
+pub fn missing_root(server: &ResolvedServer) -> Option<String> {
+    let mut variables = server.environment.iter();
+    let has_runtime = |dir: &Path| dir.join("host/fxr").is_dir();
+    if variables.any(|(name, _)| name.eq_ignore_ascii_case(ROOT_ENV))
+        || DEFAULT_ROOTS.iter().any(|dir| has_runtime(Path::new(dir)))
+    {
+        return None;
+    }
+    root_in_path(server).map(|root| display_path(&root))
+}
+
+fn root_in_path(server: &ResolvedServer) -> Option<PathBuf> {
+    let mut dirs = std::env::split_paths(server.path_env.as_deref()?);
+    let dotnet = dirs.find_map(|dir| {
+        find_executable_in_dir(&dir, "dotnet").filter(|dotnet| server.may_run(dotnet))
+    })?;
+    // Leads out of directories that only contain links to the real one.
+    let dotnet = std::fs::canonicalize(dotnet).ok()?;
+    let dir = dotnet.parent()?;
+    // The second one is that of Homebrew.
+    let mut roots = [dir.to_path_buf(), dir.parent()?.join("libexec")].into_iter();
+    roots.find(|root| root.join("host/fxr").is_dir())
 }
 
 /// Returns what a change of the file at `path` means for a server that has loaded `root`.
@@ -65,6 +106,50 @@ pub fn reload_time(message: &str) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::registry::ResolutionSource;
+
+    #[test]
+    fn dotnet_is_found_where_its_tools_do_not_look() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = std::fs::canonicalize(tmp.path()).unwrap();
+        let program = if cfg!(windows) {
+            "dotnet.exe"
+        } else {
+            "dotnet"
+        };
+        let install = |bin: &str, root: &str| {
+            std::fs::create_dir_all(dir.join(bin)).unwrap();
+            std::fs::create_dir_all(dir.join(root).join("host/fxr")).unwrap();
+            let program = dir.join(bin).join(program);
+            std::fs::write(&program, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        };
+        install("script", "script");
+        install("brew/bin", "brew/libexec");
+        install("broken", "elsewhere");
+        let server = |bin: &str| ResolvedServer {
+            preset_id: "roslyn-language-server".to_string(),
+            executable: dir.join("tools/roslyn-language-server"),
+            args: Vec::new(),
+            source: ResolutionSource::SystemPath,
+            path_env: Some(dir.join(bin).into_os_string()),
+            environment: Vec::new(),
+            trust: None,
+        };
+        assert_eq!(root_in_path(&server("script")), Some(dir.join("script")));
+        let brew = Some(dir.join("brew/libexec"));
+        assert_eq!(root_in_path(&server("brew/bin")), brew);
+        assert_eq!(root_in_path(&server("broken")), None);
+        assert_eq!(root_in_path(&server("none")), None);
+
+        let mut with_root = server("script");
+        with_root.environment = vec![(ROOT_ENV.into(), "/opt/dotnet".into())];
+        assert_eq!(missing_root(&with_root), None);
+    }
 
     #[test]
     fn the_end_of_a_reload_is_recognized_in_any_language() {

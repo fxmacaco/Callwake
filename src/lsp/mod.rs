@@ -8,6 +8,7 @@ pub mod fuzzy;
 pub mod java;
 pub mod kotlin;
 pub mod masking;
+pub mod python;
 pub mod readiness;
 pub mod settle;
 pub mod untrusted;

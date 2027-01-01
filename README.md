@@ -4,7 +4,7 @@
 
 *Trace a symbol from definition to use.*
 
-Which files call this function? Where is its return type defined? Callwake keeps language servers running between queries so your editor or coding agent can look up references, types and diagnostics as you work. It renames symbols, moves files and deletes unused code, and takes that back if it breaks something. It reviews your changes before a commit, runs only the tests that they affect, and does not let Claude Code finish while its edits leave errors behind. A single Rust binary provides the CLI, daemon and MCP server for TypeScript, JavaScript, Python, Rust, Go, Java, C and C++.
+Which files call this function? Where is its return type defined? Callwake keeps language servers running between queries so your editor or coding agent can look up references, types and diagnostics as you work. It renames symbols, moves files and deletes unused code, and takes that back if it breaks something. It reviews your changes before a commit, runs only the tests that they affect, and does not let Claude Code finish while its edits leave errors behind. A single Rust binary provides the CLI, daemon and MCP server for TypeScript, JavaScript, Python, Rust, Go, Java, Kotlin, C#, C and C++.
 
 The dashboard shows daemon status while it discovers installed language servers in the background. The CLI command is `callwake`.
 

@@ -4,7 +4,9 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use serde::{Deserialize, Serialize};
 
 use crate::daemon::files::{read_file, read_text_within};
+use crate::daemon::sync::is_left_out;
 use crate::error::{CallwakeError, Result};
+use crate::install::resolve_home_dir;
 
 /// Supported primary language families managed by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -285,12 +287,24 @@ pub fn is_in_nested_worktree(path: &Path, root: &Path) -> bool {
         .any(is_linked_worktree)
 }
 
-/// Walks upward from `start_dir` to find the nearest manifest for `language`.
+/// Walks upward from `start_dir` to find the project that a server for `language` loads: the
+/// directory of the nearest manifest, or the one of the whole build that this is a part of.
 ///
 /// Primary manifests (e.g., `tsconfig.json`/`jsconfig.json`) take precedence over
 /// fallback manifests (e.g., `package.json`). The search ends at the root of the enclosing
 /// git repository, so an unrelated manifest above a checkout is never picked up.
 pub fn find_nearest_manifest(start_dir: &Path, language: Language) -> Option<PathBuf> {
+    let project = find_nearest_project(start_dir, language)?;
+    // Servers of these languages know nothing of a project next to the one that they have loaded, or
+    // take what was built from it last.
+    Some(match language {
+        Language::Java | Language::Kotlin => jvm_build_root(&project),
+        Language::CSharp => csharp_projects_root(&project),
+        _ => project,
+    })
+}
+
+fn find_nearest_project(start_dir: &Path, language: Language) -> Option<PathBuf> {
     let (primary, fallback) = language.manifests();
     let mut fallback_hit: Option<PathBuf> = None;
 
@@ -308,6 +322,165 @@ pub fn find_nearest_manifest(start_dir: &Path, language: Language) -> Option<Pat
     }
 
     fallback_hit
+}
+
+/// Returns the directories above `dir` that are in the same checkout, from the inside out.
+fn enclosing_dirs(dir: &Path) -> impl Iterator<Item = &Path> {
+    let checkout = enclosing_checkout(dir);
+    let above = dir.ancestors().skip(1);
+    above.take_while(move |above| checkout.is_none_or(|root| above.starts_with(root)))
+}
+
+/// Returns the directory of the build that the Gradle or Maven project in `project` belongs to.
+fn jvm_build_root(project: &Path) -> PathBuf {
+    let has_any = |dir: &Path, names: &[&str]| names.iter().any(|name| has_manifest(dir, name));
+    let is_gradle_root = |dir: &Path| has_any(dir, &["settings.gradle", "settings.gradle.kts"]);
+    if is_gradle_root(project) {
+        return project.to_path_buf();
+    }
+    if has_any(project, &["build.gradle", "build.gradle.kts"]) {
+        // This is how Gradle finds it, too.
+        let root = enclosing_dirs(project).find(|dir| is_gradle_root(dir));
+        return root.unwrap_or(project).to_path_buf();
+    }
+    // A build of Maven names its parts, which may be builds with parts of their own.
+    let mut root = project;
+    for dir in enclosing_dirs(project) {
+        let within = enclosing_checkout(dir).unwrap_or(dir);
+        let build = read_text_within(within, &dir.join("pom.xml")).unwrap_or_default();
+        let mut parts = build.split("<module>").skip(1);
+        if parts.any(|part| {
+            let name = part.split("</module>").next().unwrap_or_default().trim();
+            let part = dir.join(name);
+            part == root || part == root.join("pom.xml")
+        }) {
+            root = dir;
+        }
+    }
+    root.to_path_buf()
+}
+
+/// Returns the innermost directory with all projects that the C# project in `project` refers to,
+/// if there is no solution. The server loads every project in the directory it is started in.
+fn csharp_projects_root(project: &Path) -> PathBuf {
+    const MAX_PROJECTS: usize = 64;
+    let is_solution = ["*.sln", "*.slnx"]
+        .iter()
+        .any(|name| has_manifest(project, name));
+    if is_solution {
+        return project.to_path_buf();
+    }
+    let checkout = enclosing_checkout(project);
+    let mut projects = vec![project.to_path_buf()];
+    let mut next = 0;
+    while let Some(dir) = projects.get(next).cloned() {
+        next += 1;
+        let Some(manifest) = find_manifest(&dir, "*.csproj") else {
+            continue;
+        };
+        let text = read_text_within(checkout.unwrap_or(&dir), &manifest).unwrap_or_default();
+        for reference in text.split("<ProjectReference").skip(1) {
+            let path = reference.split('"').nth(1).unwrap_or_default();
+            let path = resolve_parent_dirs(&dir.join(path.replace('\\', "/")));
+            let Some(referred) = path.as_deref().and_then(Path::parent) else {
+                continue;
+            };
+            let is_inside = checkout.is_none_or(|root| referred.starts_with(root));
+            let is_new = !projects.iter().any(|known| known == referred);
+            let is_dir = || metadata_on_disk(referred).is_some_and(|metadata| metadata.is_dir());
+            if is_inside && is_new && projects.len() < MAX_PROJECTS && is_dir() {
+                projects.push(referred.to_path_buf());
+            }
+        }
+    }
+    common_dir(project, &projects)
+}
+
+/// Returns the innermost directory with `project` and all `others`. This is only `project` if the
+/// directory would be one that holds everything that the user has.
+fn common_dir(project: &Path, others: &[PathBuf]) -> PathBuf {
+    let mut above = project.ancestors();
+    let common = above.find(|dir| others.iter().all(|other| other.starts_with(dir)));
+    let home = resolve_home_dir(None).and_then(|home| Ok(fs::canonicalize(home)?));
+    let is_wide = |dir: &Path| {
+        dir.parent().is_none() || home.as_ref().is_ok_and(|home| home.starts_with(dir))
+    };
+    let common = common.filter(|dir| *dir == project || !is_wide(dir));
+    common.unwrap_or(project).to_path_buf()
+}
+
+/// Takes `..` out of a path without following links. `None` if it leads above the root of the disk.
+pub(crate) fn resolve_parent_dirs(path: &Path) -> Option<PathBuf> {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                if !resolved.pop() {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            other => resolved.push(other),
+        }
+    }
+    Some(resolved)
+}
+
+/// Returns the directory with all files whose changes matter to a server for `language` that has
+/// loaded `project`. These may be files of its checkout that are not in there.
+pub fn watched_dir(project: &Path, language: Language) -> PathBuf {
+    let dir = dir_of_used_files(project, language);
+    // A project in a directory called `build` counts, but only if it is looked at on its own.
+    if is_left_out(&dir, project) {
+        return project.to_path_buf();
+    }
+    dir
+}
+
+fn dir_of_used_files(project: &Path, language: Language) -> PathBuf {
+    // The servers for TypeScript watch what they have read, and `cargo` reads everything again.
+    if matches!(
+        language,
+        Language::TypeScript | Language::JavaScript | Language::Rust
+    ) {
+        return project.to_path_buf();
+    }
+    let checkout = enclosing_checkout(project);
+    let (primary, fallback) = language.manifests();
+    let manifests: Vec<String> = primary
+        .iter()
+        .chain(fallback)
+        .filter_map(|name| find_manifest(project, name))
+        .filter_map(|path| read_text_within(checkout.unwrap_or(project), &path).ok())
+        .collect();
+    let go_work = (language == Language::Go)
+        .then(|| enclosing_dirs(project).find(|dir| has_manifest(dir, "go.work")))
+        .flatten();
+    if let Some(checkout) = checkout {
+        // The paths for includes may be in files that a build generates, and mostly absolute.
+        let may_be_anywhere = matches!(language, Language::C | Language::Cpp);
+        let refers_to_others = |text: &String| {
+            // The latter is about another package of a workspace of `uv`.
+            text.contains("..") || text.contains("workspace = true")
+        };
+        let needs_others = may_be_anywhere || go_work.is_some();
+        let dir = if needs_others || manifests.iter().any(refers_to_others) {
+            checkout
+        } else {
+            project
+        };
+        return dir.to_path_buf();
+    }
+    // Nothing says what belongs together, so take no more than what the project names.
+    let is_end = |c: char| c.is_whitespace() || "\"'`,;()[]{}<>=".contains(c);
+    let names = manifests.iter().flat_map(|text| text.split(is_end));
+    let mut others: Vec<PathBuf> = names
+        .filter_map(|name| Some(&name[name.find("..")?..]))
+        .filter_map(|name| resolve_parent_dirs(&project.join(name.replace('\\', "/"))))
+        .filter(|path| metadata_on_disk(path).is_some())
+        .collect();
+    others.extend(go_work.map(Path::to_path_buf));
+    common_dir(project, &others)
 }
 
 /// Returns the root of the Cargo workspace around the package in `package_root`: the outermost
@@ -1000,6 +1173,156 @@ pub(crate) mod tests {
         fs::write(tmp.path().join("f.py"), "").unwrap();
         let python = resolve_workspace(&tmp.path().join("f.py")).unwrap();
         assert_ne!(python.language, keys[0].language);
+    }
+
+    /// Creates files with a content in a repository, and returns its directory.
+    fn checkout(files: &[(&str, &str)]) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap().join("shop");
+        fs::create_dir_all(root.join(".git")).unwrap();
+        for (name, text) in files {
+            let file = root.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        (tmp, root)
+    }
+
+    #[test]
+    fn parts_of_a_gradle_or_maven_build_belong_together() {
+        let modules = "<project><modules>\n<module>core</module>\n<module> web/app/ </module>\n\
+                       </modules></project>";
+        let (_tmp, root) = checkout(&[
+            ("gradle/settings.gradle", "include 'core', 'deep:er'"),
+            ("gradle/core/build.gradle", ""),
+            ("gradle/core/src/A.java", ""),
+            ("gradle/deep/er/build.gradle.kts", ""),
+            // A build within the build.
+            ("gradle/tools/settings.gradle.kts", ""),
+            ("gradle/tools/plugin/build.gradle.kts", ""),
+            ("alone/build.gradle", ""),
+            ("maven/pom.xml", modules),
+            ("maven/core/pom.xml", "<project/>"),
+            (
+                "maven/web/app/pom.xml",
+                "<project><module>part</module></project>",
+            ),
+            ("maven/web/app/part/pom.xml", "<project/>"),
+            ("maven/example/pom.xml", "<project/>"),
+        ]);
+        for language in [Language::Java, Language::Kotlin] {
+            for (dir, project) in [
+                ("gradle", "gradle"),
+                ("gradle/core/src", "gradle"),
+                ("gradle/deep/er", "gradle"),
+                ("gradle/tools/plugin", "gradle/tools"),
+                ("alone", "alone"),
+                ("maven", "maven"),
+                ("maven/core", "maven"),
+                ("maven/web/app", "maven"),
+                ("maven/web/app/part", "maven"),
+                ("maven/example", "maven/example"),
+            ] {
+                let found = find_nearest_manifest(&root.join(dir), language);
+                assert_eq!(found, Some(root.join(project)), "{language:?} in {dir}");
+            }
+        }
+        // Nothing around the repository counts.
+        fs::write(root.with_file_name("settings.gradle"), "").unwrap();
+        let alone = find_nearest_manifest(&root.join("alone"), Language::Java);
+        assert_eq!(alone, Some(root.join("alone")));
+    }
+
+    #[test]
+    fn projects_of_csharp_that_need_each_other_belong_together() {
+        let refers = |path: &str| format!("<Project>\n<ProjectReference Include=\"{path}\" />");
+        let (_tmp, root) = checkout(&[
+            ("src/App/App.csproj", &refers("..\\Core\\Core.csproj")),
+            (
+                "src/Core/Core.csproj",
+                &refers("../../lib/Money/Money.csproj"),
+            ),
+            ("lib/Money/Money.csproj", "<Project />"),
+            ("lib/Loop/Loop.csproj", &refers("../Loop/Loop.csproj")),
+            (
+                "lib/Out/Out.csproj",
+                &refers("../../../../Other/Other.csproj"),
+            ),
+        ]);
+        for (dir, project) in [
+            ("src/App", ""),
+            ("src/Core", ""),
+            ("lib/Money", "lib/Money"),
+            ("lib/Loop", "lib/Loop"),
+            ("lib/Out", "lib/Out"),
+        ] {
+            let found = find_nearest_manifest(&root.join(dir), Language::CSharp);
+            assert_eq!(found, Some(root.join(project)), "{dir}");
+        }
+        fs::write(root.join("src/Shop.sln"), "").unwrap();
+        let found = find_nearest_manifest(&root.join("src/App"), Language::CSharp);
+        assert_eq!(found, Some(root.join("src")));
+    }
+
+    #[test]
+    fn files_around_a_project_are_watched_if_it_uses_them() {
+        let (_tmp, root) = checkout(&[
+            ("alone/pyproject.toml", "[project]\nname = \"a\"\n"),
+            (
+                "paths/pyproject.toml",
+                "[tool.pyright]\nextraPaths = [\"../lib\"]\n",
+            ),
+            (
+                "member/pyproject.toml",
+                "[tool.uv.sources]\nlib = { workspace = true }\n",
+            ),
+            ("go/go.work", "use ./a\n"),
+            ("go/a/go.mod", "module a\n"),
+            ("other/go.mod", "module b\nreplace a => ../go/a\n"),
+            ("alone/go.mod", "module c\n"),
+            ("alone/tsconfig.json", "{ \"include\": [\"../lib\"] }"),
+            ("alone/compile_commands.json", "[]"),
+            ("flags/compile_flags.txt", "-Iinclude\n-I../lib\n"),
+            ("lib/rate.h", ""),
+            (
+                "build/app/pyproject.toml",
+                "[tool.pyright]\nextraPaths = [\"../lib\"]\n",
+            ),
+        ]);
+        for (dir, language, expected) in [
+            ("alone", Language::Python, false),
+            ("paths", Language::Python, true),
+            ("member", Language::Python, true),
+            ("go/a", Language::Go, true),
+            ("other", Language::Go, true),
+            ("alone", Language::Go, false),
+            ("alone", Language::TypeScript, false),
+            ("alone", Language::Cpp, true),
+            ("build/app", Language::Python, false),
+        ] {
+            let project = root.join(dir);
+            let watched = if expected { &root } else { &project };
+            let found = watched_dir(&project, language);
+            assert_eq!(found, *watched, "{language:?} in {dir}");
+        }
+
+        // Without a repository, only what the manifest names counts.
+        fs::remove_dir(root.join(".git")).unwrap();
+        for (dir, language, expected) in [
+            ("alone", Language::Python, "alone"),
+            ("paths", Language::Python, ""),
+            ("go/a", Language::Go, "go"),
+            ("other", Language::Go, ""),
+            ("alone", Language::Cpp, "alone"),
+            ("flags", Language::Cpp, ""),
+        ] {
+            let found = watched_dir(&root.join(dir), language);
+            assert_eq!(found, root.join(expected), "{language:?} in {dir}");
+        }
+        let home = fs::canonicalize(resolve_home_dir(None).unwrap()).unwrap();
+        let project = home.join("a").join("app");
+        let common = common_dir(&project, &[home.join("b")]);
+        assert_eq!(common, project);
     }
 
     #[test]

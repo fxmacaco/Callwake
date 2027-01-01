@@ -30,10 +30,19 @@ Callwake now speaks up at the right moment: it offers an outline before a huge f
 - With the hooks of Claude Code, the server for every language starts when you send a message, and not only the one for Java.
 - `callwake setup` asks for a directory when it is started in the home directory, instead of looking through everything in it.
 - `callers` lists every line of a call and says when the answer is complete, and `rename` lists the changed lines instead of their number. In a test, agents had searched for both again to make sure.
+- `check` on a directory leaves out Python files that the configuration of Pyright excludes, as `pyright -p .` does, and says how many there are.
+- The modules of a Gradle or Maven build share one server, and so do C# projects that refer to each other without a solution. Each used to have one of its own, which did not notice changes in the others.
+- `jdtls` 1.64 needs Java 25. `callwake setup` and `doctor` now ask for the version that the installed `jdtls` needs.
+- Servers for C# also start if .NET comes from Homebrew or the install script of Microsoft and `DOTNET_ROOT` is not set.
+- If a language server cannot start, the reason includes what it has said itself.
 
 ### Fixed
 
 - After a Java file was deleted, or a class in a file with another name was used, `check --dependents`, `review` and the hook at the end left out files in the same package that still used it, and could report that all was well.
+- The first check of a Java file after another one was changed could still be about the old code.
+- Changes of files outside of a project that it uses could go unnoticed: C and C++ headers, libraries in `extraPaths` of Pyright, and modules in the same `go.work`.
+- A new, changed or deleted Python library in the project only counted after five seconds, or not at all. A check of a library after one of a file that imports it waited for 15 seconds and found nothing.
+- A Go file that was deleted and restored could be reported as missing until the server was restarted, and checks were often `partial` after a file was added.
 - The type in `static Cart total()` was taken for a definition of `Cart`.
 
 ## [1.1.0] - 2026-12-30

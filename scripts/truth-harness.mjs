@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // Compares what `callwake check` and `callwake hook` say about broken code with the verdict of the
-// compilers: `cargo check`, `tsc`, `pyright` and, if asked for, `dotnet build` and Gradle. Looks for
-// false cleans, which are answers that report no error although the compiler rejects the code.
+// compilers: `cargo check`, `tsc`, `pyright` and, if asked for, `go build`, `dotnet build` and
+// Gradle. Looks for false cleans, which are answers that report no error although the compiler
+// rejects the code.
 //
 //   cargo build --release --locked
-//   node scripts/truth-harness.mjs [--bin <callwake>] [--only rust,typescript,python,csharp,kotlin] [--runs 300]
-//        [--workers 3] [--suite cases,regressions] [--rounds 20] [--match <part of the name
-//        of regressions>] [--path <dir with servers and compilers>]... [--json <file>]
+//   node scripts/truth-harness.mjs [--bin <callwake>]
+//        [--only rust,typescript,python,go,csharp,java,kotlin] [--runs 300] [--workers 3]
+//        [--suite cases,regressions] [--rounds 20] [--match <part of the name of regressions>]
+//        [--path <dir with servers and compilers>]... [--json <file>]
 //        [--typescript-server vtsls|tsc|typescript-language-server]
 //
 // Every run restores the working code and asks about that, then writes an error and asks at once.
@@ -97,7 +99,8 @@ function findGradle() {
 /** Returns the launcher of a server, which only callwake has to start. */
 function findLauncher(name) {
   const dirs = SEARCH_PATH.split(path.delimiter).filter(Boolean);
-  return dirs.map((dir) => path.join(dir, WINDOWS ? `${name}.cmd` : name)).find((file) => fs.existsSync(file)) ?? null;
+  const files = WINDOWS ? [`${name}.cmd`, `${name}.bat`] : [name];
+  return dirs.flatMap((dir) => files.map((file) => path.join(dir, file))).find((file) => fs.existsSync(file)) ?? null;
 }
 
 /** `tsc` is a script, which Windows can only start through a shell. Its package lies next to it. */
@@ -230,17 +233,18 @@ function findTsServer() {
   return null;
 }
 
-const PY_USER = "from price import total\n\n\ndef sum_all(items: list[int]) -> int:\n    return sum(total(item) for item in items)\n";
-const py = (body) => ({ "cart.py": `${PY_USER}\n\n${body}\n` });
+const PY_USER = "from price import total\nfrom rates import rate\n\nRATE: int = rate()\n\n\ndef sum_all(items: list[int]) -> int:\n    return sum(total(item) for item in items)\n";
+const py = (body) => ({ "src/cart.py": `${PY_USER}\n\n${body}\n` });
 const PYTHON = {
   tools: { "pyright-langserver": findCommand("pyright-langserver"), pyright: findCommand("pyright") },
   base: {
-    "pyproject.toml": '[project]\nname = "shop"\nversion = "0.1.0"\n\n[tool.pyright]\ntypeCheckingMode = "standard"\n',
-    "main.py": "VERSION = 1\n",
-    "cart.py": PY_USER,
-    "price.py": "def total(net: int) -> int:\n    return net * 2\n",
+    "pyproject.toml": '[project]\nname = "shop"\nversion = "0.1.0"\n\n[tool.pyright]\ninclude = ["src"]\nextraPaths = ["vendored"]\ntypeCheckingMode = "standard"\n',
+    "src/main.py": "VERSION = 1\n",
+    "src/cart.py": PY_USER,
+    "src/price.py": "def total(net: int) -> int:\n    return net * 2\n",
+    "vendored/rates.py": "def rate() -> int:\n    return 20\n",
   },
-  target: "cart.py",
+  target: "src/cart.py",
   hint: "\n\ndef hinted(unused: int) -> None:\n    import os\n",
   cases: [
     { name: "reportAssignmentType", files: py('a: int = "text"') },
@@ -253,10 +257,14 @@ const PYTHON = {
     { name: "reportOptionalMemberAccess", files: py("def a(x: str | None) -> str:\n    return x.upper()") },
     { name: "reportIndexIssue", files: py("a = total(1)[0]") },
     { name: "syntax error", files: py("def a(:\n    pass") },
-    { name: "callee changed, caller asked", files: { "price.py": "def total(net: int) -> str:\n    return str(net)\n" } },
+    { name: "callee changed, caller asked", files: { "src/price.py": "def total(net: int) -> str:\n    return str(net)\n" } },
+    // Files outside of what the project includes are libraries for `pyright`.
+    { name: "library changed, caller asked", files: { "vendored/rates.py": "def rate() -> str:\n    return '20'\n" } },
+    { name: "library deleted, caller asked", files: { "vendored/rates.py": null } },
+    { name: "new library, caller asked", files: { "vendored/fees.py": "def fee(net: int, tax: int) -> int:\n    return net + tax\n", ...py("from fees import fee\n\na = fee(1)") } },
     { name: "error in one file, directory", files: py('a: int = "text"'), target: ".", directory: true },
-    { name: "callee changed, directory", files: { "price.py": "def total(net: int, tax: int) -> int:\n    return net + tax\n" }, target: ".", directory: true },
-    { name: "callee renamed, dependents asked", files: { "price.py": "def gross(net: int) -> int:\n    return net * 2\n" }, target: "price.py", dependents: true },
+    { name: "callee changed, directory", files: { "src/price.py": "def total(net: int, tax: int) -> int:\n    return net + tax\n" }, target: ".", directory: true },
+    { name: "callee renamed, dependents asked", files: { "src/price.py": "def gross(net: int) -> int:\n    return net * 2\n" }, target: "src/price.py", dependents: true },
     { name: "broken pyproject", files: { "pyproject.toml": '[project]\nname = "shop"\nversion = "0.1.0"\n\n[tool.pyright]\ntypeCheckingMode = strict\n' }, project: true },
   ],
   async compile(dir, env) {
@@ -323,23 +331,27 @@ const CSHARP = {
   },
 };
 
-const KT = "src/main/kotlin/shop";
+const KT = "core/src/main/kotlin/shop";
+const KT_MAIN = "app/src/main/kotlin/shop/app/Main.kt";
 const KT_USER = "package shop\n\nclass Cart {\n    private val items = mutableListOf<Int>()\n\n    fun add(item: Int) {\n        items.add(item)\n    }\n\n    fun sum(): Int = items.map { total(it) }.sum()\n}\n";
 const KT_PRICE = "package shop\n\nfun total(net: Int): Int = net + net / 5\n";
 const KT_CHANGED_PRICE = KT_PRICE.replace("net: Int)", "net: Int, tax: Int)");
 const kt = (body) => ({ [`${KT}/Cart.kt`]: `${KT_USER}\n${body}\n` });
-const KT_BUILD = 'plugins {\n    kotlin("jvm") version "2.3.0"\n}\n\nrepositories {\n    mavenCentral()\n}\n';
+const KT_BUILD = 'plugins {\n    kotlin("jvm")\n}\n\nrepositories {\n    mavenCentral()\n}\n';
+const KT_APP_BUILD = `${KT_BUILD}\ndependencies {\n    implementation(project(":core"))\n}\n`;
 const GRADLE = findGradle();
 const KOTLIN = {
   tools: { gradle: GRADLE?.jar, java: find("java"), "kotlin-lsp": findLauncher("kotlin-lsp") ?? find("intellij-server") },
   trusted: true,
   base: {
-    "settings.gradle.kts": 'rootProject.name = "shop"\n',
-    "build.gradle.kts": KT_BUILD,
+    "settings.gradle.kts": 'rootProject.name = "shop"\ninclude("core", "app")\n',
+    "build.gradle.kts": 'plugins {\n    kotlin("jvm") version "2.3.0" apply false\n}\n',
+    "core/build.gradle.kts": KT_BUILD,
+    "app/build.gradle.kts": KT_APP_BUILD,
     "gradle/wrapper/gradle-wrapper.properties": `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-${GRADLE?.version}-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
     [`${KT}/Cart.kt`]: KT_USER,
     [`${KT}/Price.kt`]: KT_PRICE,
-    [`${KT}/Main.kt`]: "package shop\n\nfun main() {\n    val cart = Cart()\n    cart.add(100)\n    println(cart.sum())\n}\n",
+    [KT_MAIN]: "package shop.app\n\nimport shop.Cart\n\nfun main() {\n    val cart = Cart()\n    cart.add(100)\n    println(cart.sum())\n}\n",
   },
   target: `${KT}/Cart.kt`,
   hint: "\nprivate fun unusedElsewhere() {\n    var never = 1\n}\n",
@@ -353,24 +365,115 @@ const KOTLIN = {
     { name: "not exhaustive", files: kt("enum class E { A, B }\nfun a(e: E): Int = when (e) { E.A -> 1 }") },
     { name: "syntax error", files: kt("fun a(: Int = 1") },
     { name: "callee changed, caller asked", files: { [`${KT}/Price.kt`]: KT_CHANGED_PRICE } },
+    { name: "callee in other project, caller asked", files: { [`${KT}/Cart.kt`]: KT_USER.replace("sum()", "sum(tax: Int)") }, target: KT_MAIN },
     { name: "callee deleted, caller asked", files: { [`${KT}/Price.kt`]: null } },
     { name: "new callee, caller asked", files: { [`${KT}/Fee.kt`]: "package shop\n\nfun fee(net: Int): Int = net\n", [`${KT}/Cart.kt`]: KT_USER.replace("total(it)", "fee(it, 1)") } },
     { name: "error in one file, directory", files: kt('fun a(): Int = "text"'), target: ".", directory: true },
     { name: "callee changed, directory", files: { [`${KT}/Price.kt`]: KT_CHANGED_PRICE }, target: ".", directory: true },
     { name: "callee deleted, directory", files: { [`${KT}/Price.kt`]: null }, target: ".", directory: true },
     { name: "callee renamed, dependents asked", files: { [`${KT}/Price.kt`]: KT_PRICE.replace("total", "gross") }, target: `${KT}/Price.kt`, dependents: true },
-    { name: "options of the build", files: { "build.gradle.kts": `${KT_BUILD}\nkotlin {\n    explicitApi()\n}\n` } },
+    { name: "options of the build", files: { "core/build.gradle.kts": `${KT_BUILD}\nkotlin {\n    explicitApi()\n}\n` } },
+    { name: "dependency removed from build", files: { "app/build.gradle.kts": KT_BUILD }, target: KT_MAIN },
   ],
   async compile(dir, env) {
     // `gradlew` is a script, which Windows can only start through a shell.
-    const done = await exec(this.tools.java, ["-cp", GRADLE.jar, "org.gradle.launcher.GradleMain", "compileKotlin", "--console=plain", "-q"], { cwd: dir, env });
+    const done = await exec(this.tools.java, ["-cp", GRADLE.jar, "org.gradle.launcher.GradleMain", "compileKotlin", "--continue", "--console=plain", "-q"], { cwd: dir, env });
     const root = pathToFileURL(fs.realpathSync.native(dir)).href.toLowerCase();
     const errors = [...done.stderr.matchAll(/^e: (file:\S+?):\d+:\d+ (.+)$/gm)];
     return { rejected: done.code !== 0, errors: errors.map(([, file, message]) => ({ file: decodeURI(file).slice(root.length + 1), code: null, message })) };
   },
 };
 
-const ECOSYSTEMS = { rust: RUST, typescript: TYPESCRIPT, python: PYTHON, csharp: CSHARP, kotlin: KOTLIN };
+const JAVA_CORE = "core/src/main/java/shop";
+const JAVA_MAIN = "app/src/main/java/shop/app/Main.java";
+const JAVA_USER = "package shop;\n\nimport java.util.ArrayList;\nimport java.util.List;\n\npublic class Cart {\n    private final List<Integer> items = new ArrayList<>();\n\n    public void add(int item) {\n        items.add(item);\n    }\n\n    public int sum() {\n        return items.stream().mapToInt(Price::total).sum();\n    }\n}\n";
+const JAVA_PRICE = "package shop;\n\npublic final class Price {\n    private Price() {}\n\n    public static int total(int net) {\n        return net + net / 5;\n    }\n}\n";
+const JAVA_CHANGED_PRICE = JAVA_PRICE.replace("int net)", "int net, int tax)");
+const java = (body) => ({ [`${JAVA_CORE}/Cart.java`]: `${JAVA_USER}\nclass Extra {\n    ${body}\n}\n` });
+const JAVA_APP_BUILD = "plugins {\n    id 'application'\n}\n\ndependencies {\n    implementation project(':core')\n}\n";
+const JAVA = {
+  tools: { gradle: GRADLE?.jar, java: find("java"), jdtls: findLauncher("jdtls") },
+  trusted: true,
+  base: {
+    "settings.gradle": "rootProject.name = 'shop'\ninclude 'core', 'app'\n",
+    "gradle/wrapper/gradle-wrapper.properties": KOTLIN.base["gradle/wrapper/gradle-wrapper.properties"],
+    "core/build.gradle": "plugins {\n    id 'java-library'\n}\n",
+    "app/build.gradle": JAVA_APP_BUILD,
+    [`${JAVA_CORE}/Cart.java`]: JAVA_USER,
+    [`${JAVA_CORE}/Price.java`]: JAVA_PRICE,
+    [JAVA_MAIN]: "package shop.app;\n\nimport shop.Cart;\n\npublic class Main {\n    public static void main(String[] args) {\n        Cart cart = new Cart();\n        cart.add(100);\n        System.out.println(cart.sum());\n    }\n}\n",
+  },
+  target: `${JAVA_CORE}/Cart.java`,
+  hint: "\nclass Elsewhere {\n    private void unused() {}\n}\n",
+  cases: [
+    { name: "unknown name", files: java("int a() { return missing; }") },
+    { name: "unknown type", files: java("Missing a() { return null; }") },
+    { name: "mismatched types", files: java('int a() { return "text"; }') },
+    { name: "missing return", files: java("int a(boolean b) { if (b) return 1; }") },
+    { name: "unassigned variable", files: java("int a() { int b; return b; }") },
+    { name: "unreported exception", files: java("void a() { throw new Exception(); }") },
+    { name: "final variable reassigned", files: java("void a() { final int b = 1; b = 2; }") },
+    { name: "not exhaustive", files: java("enum E { A, B }\n    int a(E e) { return switch (e) { case A -> 1; }; }") },
+    { name: "syntax error", files: java("int a( { return 1; }") },
+    { name: "callee changed, caller asked", files: { [`${JAVA_CORE}/Price.java`]: JAVA_CHANGED_PRICE } },
+    { name: "callee in other project, caller asked", files: { [`${JAVA_CORE}/Cart.java`]: JAVA_USER.replace("sum() {", "sum(int tax) {") }, target: JAVA_MAIN },
+    { name: "callee deleted, caller asked", files: { [`${JAVA_CORE}/Price.java`]: null } },
+    { name: "new callee, caller asked", files: { [`${JAVA_CORE}/Fee.java`]: "package shop;\n\nfinal class Fee {\n    static int of(int net, int tax) {\n        return net + tax;\n    }\n}\n", [`${JAVA_CORE}/Cart.java`]: JAVA_USER.replace("Price::total", "Fee::of") } },
+    { name: "error in one file, directory", files: java('int a() { return "text"; }'), target: ".", directory: true },
+    { name: "callee changed, directory", files: { [`${JAVA_CORE}/Price.java`]: JAVA_CHANGED_PRICE }, target: ".", directory: true },
+    { name: "callee deleted, directory", files: { [`${JAVA_CORE}/Price.java`]: null }, target: ".", directory: true },
+    { name: "callee renamed, dependents asked", files: { [`${JAVA_CORE}/Price.java`]: JAVA_PRICE.replace("total", "gross") }, target: `${JAVA_CORE}/Price.java`, dependents: true },
+    { name: "dependency removed from build", files: { "app/build.gradle": JAVA_APP_BUILD.replace("implementation project(':core')", "") }, target: JAVA_MAIN },
+  ],
+  async compile(dir, env) {
+    const done = await exec(this.tools.java, ["-cp", GRADLE.jar, "org.gradle.launcher.GradleMain", "classes", "--continue", "--console=plain", "-q"], { cwd: dir, env });
+    const root = fs.realpathSync.native(dir);
+    const errors = [...done.stderr.matchAll(/^(.+\.java):\d+: error: (.+)$/gm)];
+    return { rejected: done.code !== 0, errors: errors.map(([, file, message]) => ({ file: path.relative(root, file).replaceAll("\\", "/"), code: null, message })) };
+  },
+};
+
+const GO_USER = "package core\n\n// Cart holds net prices.\ntype Cart struct{ items []int }\n\n// Add puts a price into the cart.\nfunc (c *Cart) Add(net int) { c.items = append(c.items, net) }\n\n// Sum returns what the cart costs.\nfunc (c *Cart) Sum() int {\n\tsum := 0\n\tfor _, item := range c.items {\n\t\tsum += Total(item)\n\t}\n\treturn sum\n}\n";
+const GO_PRICE = "package core\n\n// Total adds the tax to a net price.\nfunc Total(net int) int { return net + net/5 }\n";
+const GO_CHANGED_PRICE = GO_PRICE.replace("net int)", "net int, tax int)");
+const go = (body) => ({ "core/cart.go": `${GO_USER}\n${body}\n` });
+const GO = {
+  tools: { go: find("go"), gopls: find("gopls") },
+  base: {
+    "go.work": "go 1.22\n\nuse (\n\t./app\n\t./core\n)\n",
+    "core/go.mod": "module example.test/core\n\ngo 1.22\n",
+    "core/cart.go": GO_USER,
+    "core/price.go": GO_PRICE,
+    "app/go.mod": "module example.test/app\n\ngo 1.22\n",
+    "app/main.go": 'package main\n\nimport "example.test/core"\n\nfunc main() {\n\tvar cart core.Cart\n\tcart.Add(100)\n\tprintln(cart.Sum())\n}\n',
+  },
+  target: "core/cart.go",
+  hint: "\nfunc elsewhere(unused int) {}\n",
+  cases: [
+    { name: "undefined name", files: go("func A() int { return missing }") },
+    { name: "mismatched types", files: go('func A() int { return "text" }') },
+    { name: "missing return", files: go("func A(b bool) int {\n\tif b {\n\t\treturn 1\n\t}\n}") },
+    { name: "unused variable", files: go("func A() {\n\tb := 1\n}") },
+    { name: "missing argument", files: go("var A = Total()") },
+    { name: "unknown import", files: { "core/cart.go": GO_USER.replace("package core\n", 'package core\n\nimport "example.test/nowhere"\n\nvar A = nowhere.A\n') } },
+    { name: "syntax error", files: go("func A( int { return 1 }") },
+    { name: "callee changed, caller asked", files: { "core/price.go": GO_CHANGED_PRICE } },
+    { name: "callee in other module, caller asked", files: { "core/cart.go": GO_USER.replace("Sum()", "Sum(tax int)") }, target: "app/main.go" },
+    { name: "callee deleted, caller asked", files: { "core/price.go": null } },
+    { name: "new callee, caller asked", files: { "core/fee.go": "package core\n\nfunc fee(net int, tax int) int { return net + tax }\n", ...go("var A = fee(1)") } },
+    { name: "module gone, caller asked", files: { "core/cart.go": null, "core/price.go": null }, target: "app/main.go" },
+    { name: "error in one file, directory", files: go('func A() int { return "text" }'), target: "core", directory: true },
+    { name: "callee changed, directory", files: { "core/price.go": GO_CHANGED_PRICE }, target: "core", directory: true },
+    { name: "callee renamed, dependents asked", files: { "core/price.go": GO_PRICE.replaceAll("Total", "Gross") }, target: "core/price.go", dependents: true },
+  ],
+  async compile(dir, env) {
+    const done = await exec(this.tools.go, ["build", "./app/...", "./core/..."], { cwd: dir, env });
+    const errors = [...done.stderr.matchAll(/^(?:vet: )?(\S+\.go):\d+:\d+: (.+)$/gm)];
+    return { rejected: done.code !== 0, errors: errors.map(([, file, message]) => ({ file: file.replaceAll("\\", "/"), code: null, message })) };
+  },
+};
+
+const ECOSYSTEMS = { rust: RUST, typescript: TYPESCRIPT, python: PYTHON, go: GO, csharp: CSHARP, java: JAVA, kotlin: KOTLIN };
 
 // --- Asking callwake ------------------------------------------------------------------------------
 

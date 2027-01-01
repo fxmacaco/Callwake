@@ -8,6 +8,7 @@ use tokio::time::{timeout_at, Instant};
 use crate::daemon::root::Language;
 use crate::error::{CallwakeError, Result};
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsSummary, MAX_DIAGNOSTICS_CAP};
+use crate::lsp::python::without_excluded;
 use crate::lsp::verdict::{CheckScope, CheckStatus, ScopeKind, Verdict};
 use crate::tools::dependents::{find_dependents, History};
 use crate::tools::sources::{collect_source_files, plan_check, CheckUnit, SkippedFiles};
@@ -34,6 +35,8 @@ pub struct CheckTarget {
     pub units: Vec<CheckUnit>,
     /// Source files in the requested directory that cannot be checked.
     pub skipped: SkippedFiles,
+    /// Number of those that the configuration of their project excludes.
+    pub excluded: usize,
     /// The directory is too large to look at all of its files.
     pub truncated: bool,
     /// Time after which no further files are checked.
@@ -93,6 +96,7 @@ impl CheckTarget {
             kind: ScopeKind::Dependents,
             units: plan_check(&files),
             skipped: SkippedFiles::default(),
+            excluded: 0,
             truncated: found.truncated,
             time_limit: DIRECTORY_LIMIT,
             max_diagnostics: MAX_DIAGNOSTICS_CAP,
@@ -112,6 +116,7 @@ impl CheckTarget {
                     .map(|unit| unit.files.len())
                     .sum::<usize>(),
             package: None,
+            files_excluded: self.excluded,
         }
     }
 }
@@ -139,6 +144,7 @@ pub fn resolve_check_target_from(dir: &Path, raw: &Path) -> Result<CheckTarget> 
             kind: ScopeKind::File,
             units: vec![unit],
             skipped: SkippedFiles::default(),
+            excluded: 0,
             truncated: false,
             time_limit: DIRECTORY_LIMIT,
             max_diagnostics: MAX_DIAGNOSTICS_CAP,
@@ -158,12 +164,15 @@ pub fn resolve_check_target_from(dir: &Path, raw: &Path) -> Result<CheckTarget> 
             }
             return Err(CallwakeError::LanguageUnsupported(message));
         }
+        let all = found.files.len();
+        let files = without_excluded(found.files);
         return Ok(CheckTarget {
             path: canonical,
             workspace_root,
             kind: ScopeKind::Directory,
-            units: plan_check(&found.files),
+            units: plan_check(&files),
             skipped: found.skipped,
+            excluded: all - files.len(),
             truncated: found.truncated,
             time_limit: DIRECTORY_LIMIT,
             max_diagnostics: MAX_DIAGNOSTICS_CAP,
@@ -193,7 +202,7 @@ pub async fn execute_check_on(
 ) -> Result<DiagnosticsSummary> {
     match (target.kind, target.units.as_slice()) {
         (ScopeKind::File, [unit]) => {
-            let mut summary = check_unit(backend, target, unit).await?;
+            let mut summary = check_unit(backend, target, unit, true).await?;
             let checked = usize::from(summary.status != CheckStatus::Unavailable);
             summary.scope = Some(CheckScope {
                 package: summary.package.take(),
@@ -209,12 +218,15 @@ async fn check_unit(
     backend: &ToolBackend,
     target: &CheckTarget,
     unit: &CheckUnit,
+    // No other request of the target is running, so the server may be replaced for this one.
+    is_alone: bool,
 ) -> Result<DiagnosticsSummary> {
     let mut params = json!({
         "file": unit.file().display().to_string(),
         "workspace_root": target.workspace_root.display().to_string(),
         "workspace_wide": unit.whole_project,
-        "hints": target.with_hints
+        "hints": target.with_hints,
+        "alone": is_alone
     });
     if unit.whole_project {
         if target.kind == ScopeKind::Directory {
@@ -246,7 +258,7 @@ async fn check_directory(
                     return;
                 };
                 // On the heap, because eight of them do not fit on the stack of the main thread.
-                let request = Box::pin(check_unit(backend, target, unit));
+                let request = Box::pin(check_unit(backend, target, unit, index == 0));
                 let Ok(result) = timeout_at(deadline, request).await else {
                     return;
                 };
@@ -401,6 +413,7 @@ pub fn failed_check(path: Option<&Path>, err: &CallwakeError) -> DiagnosticsSumm
             files_checked: 0,
             files_total: usize::from(kind == ScopeKind::File),
             package: None,
+            files_excluded: 0,
         }),
         ..DiagnosticsSummary::default()
     };
@@ -481,7 +494,12 @@ pub(crate) fn describe_scope(scope: &CheckScope, cwd: Option<&Path>) -> String {
         },
         ScopeKind::Directory => {
             let (checked, total) = (scope.files_checked, scope.files_total);
-            format!("{checked} of {} in {path}", describe_files(total))
+            let mut text = format!("{checked} of {} in {path}", describe_files(total));
+            if scope.files_excluded > 0 {
+                let files = describe_files(scope.files_excluded);
+                text.push_str(&format!(", without {files} that the project excludes"));
+            }
+            text
         }
         ScopeKind::Dependents => {
             let (checked, total) = (scope.files_checked, scope.files_total);
@@ -589,6 +607,7 @@ mod tests {
             kind: ScopeKind::Directory,
             units,
             skipped: SkippedFiles::default(),
+            excluded: 0,
             truncated: false,
             time_limit: DIRECTORY_LIMIT,
             max_diagnostics: MAX_DIAGNOSTICS_CAP,
@@ -633,6 +652,7 @@ mod tests {
                 files_checked: 1,
                 files_total: 1,
                 package: package.map(str::to_string),
+                files_excluded: 0,
             });
             format_check_text(&summary, Some(Path::new("/repo")))
         };
@@ -687,6 +707,16 @@ mod tests {
         assert_eq!(
             format_check_text(&all, None),
             "No diagnostics.\n[status: complete | scope: 6 of 6 files in /repo]"
+        );
+        let others_excluded = CheckTarget {
+            excluded: 1,
+            ..target.clone()
+        };
+        let all = merge(&others_excluded, vec![clean(), clean(), clean()]).unwrap();
+        assert_eq!(
+            format_check_text(&all, None),
+            "No diagnostics.\n[status: complete | scope: 6 of 6 files in /repo, without 1 file that \
+             the project excludes]"
         );
 
         let broken = result(

@@ -275,6 +275,7 @@ impl DaemonState {
         // Clients before 1.1.0 do not say whether they want them, and expect all.
         let with_hints = req.params["hints"].as_bool().unwrap_or(true);
         let directory = optional_path_param(&req.params, "directory");
+        let is_alone = req.params["alone"].as_bool().unwrap_or(false);
         if Language::from_path(Path::new(required_str_param(&req.params, "file")?))?
             == Language::Rust
         {
@@ -315,6 +316,12 @@ impl DaemonState {
             } = &document;
             let client = &session.client;
             session.wait_for_config_reload().await;
+            if is_alone
+                && attempt < MAX_CHECK_ATTEMPTS
+                && session.is_silent_library(&document.path, uri).await?
+            {
+                continue;
+            }
 
             let target = DiagnosticsTarget {
                 uri,

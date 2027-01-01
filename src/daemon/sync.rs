@@ -162,6 +162,8 @@ pub struct DocumentSyncState {
     edits: u64,
     /// Changed files that are not open and that the server has not read again yet.
     unread: BTreeSet<PathBuf>,
+    /// The document that was opened before all others.
+    first: Option<PathBuf>,
 }
 
 impl Default for DocumentSyncState {
@@ -183,6 +185,7 @@ impl DocumentSyncState {
             changes: 0,
             edits: 0,
             unread: BTreeSet::new(),
+            first: None,
         }
     }
 
@@ -238,6 +241,7 @@ impl DocumentSyncState {
     /// `push_baseline` is the diagnostics store revision read before sending.
     pub fn commit(&mut self, pending: &PendingSync, push_baseline: u64) -> FileSnapshot {
         self.uses += 1;
+        self.first.get_or_insert_with(|| pending.path.clone());
         let version = match pending.action {
             SyncAction::Open { version, .. } | SyncAction::Change { version, .. } => version,
             SyncAction::Unchanged { version, .. } => {
@@ -278,6 +282,11 @@ impl DocumentSyncState {
     /// Number of calls of [`Self::note_edit`].
     pub fn edits(&self) -> u64 {
         self.edits
+    }
+
+    /// Returns true if the server has never got another document than the one at `path` before it.
+    pub fn is_first(&self, path: &Path) -> bool {
+        self.first.as_deref().is_none_or(|first| first == path)
     }
 
     /// Remembers that the server has to read the file at `path` again.
@@ -961,6 +970,11 @@ fn is_in_ignored_dir(root: &Path, path: &Path) -> bool {
         ".gradle",
     ];
     has_dir(root, path, IGNORED_DIRS)
+}
+
+/// Returns true if the files in `dir` are left out of what is watched in `root`, or only some count.
+pub fn is_left_out(root: &Path, dir: &Path) -> bool {
+    is_in_ignored_dir(root, dir) || is_output(root, dir)
 }
 
 /// Returns true for files that tools generate, and for the directories they are in. These contain

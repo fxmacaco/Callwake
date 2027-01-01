@@ -975,6 +975,8 @@ fn claude_is_only_held_back_for_errors_that_it_has_caused() {
     let old = "import { a } from './lib';\nexport const broken = a;\n";
     let main = workspace.write("main.ts", old);
     let cli = Cli::new(&workspace);
+    // An edit does not wait for long, and the server may have to start first.
+    assert!(cli.run(&["outline", "lib.ts"]).status.success());
     std::thread::sleep(Duration::from_millis(50));
     let stop = |is_active| answer_to(&cli, &workspace, "Stop", is_active);
     let edit = |file: &Path, text: &str| {

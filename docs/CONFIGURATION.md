@@ -17,7 +17,7 @@ callwake setup ~/code             # show it, ask, and do it
 | `rust-analyzer` | `rustup component add` |
 | `gopls` | `go install` |
 | `clangd` 23.1.0 | Download of the official build from GitHub, for Windows, macOS and Linux on x86-64 |
-| `jdtls` 1.64.0 | Download from the Eclipse Foundation. It needs Java 21 or later, but your projects may use an older one. |
+| `jdtls` 1.64.0 | Download from the Eclipse Foundation. It needs Java 25 or later to run, but your projects may use an older one. |
 | `roslyn-language-server` | `dotnet tool install`. It needs .NET 10. |
 | `kotlin-lsp` | Not by Callwake. Its [project page](https://github.com/Kotlin/kotlin-lsp) has the downloads. |
 
@@ -203,7 +203,7 @@ This adds the server entry and the following to `~/.claude/settings.json`. `--dr
 
 `tsc` is a language server since TypeScript 7, and older versions of it are passed over. The version in the `node_modules` of the project decides about the order: `tsc` comes first if it is 7 or later, and last if it is older. `vtsls` brings a TypeScript of its own. `typescript-language-server` needs an installed one before version 7: `npm install -g typescript-language-server typescript@6`.
 
-**Java.** `jdtls` runs the Gradle or Maven build of a project to find its source folders and libraries, so Callwake only starts it in a [trusted workspace](#trusted-workspaces). The first time can take minutes, because libraries are downloaded. Until then, checks are `partial`. What it knows about a project is kept next to the logs, and deleted 30 days after the last use. Like in Eclipse and VS Code, it compiles to `target` (Maven) or `bin` (Gradle) in the project, so `bin/` belongs in `.gitignore`. Files outside of the source folders of the build are `partial`, and only their syntax is checked.
+**Java.** `jdtls` runs the Gradle or Maven build of a project to find its source folders and libraries, so Callwake only starts it in a [trusted workspace](#trusted-workspaces). The first time can take minutes, because libraries are downloaded. Until then, checks are `partial`. What it knows about a project is kept next to the logs, and deleted 30 days after the last use. Like in Eclipse and VS Code, it compiles to `target` (Maven) or `bin` (Gradle) in the project, so `bin/` belongs in `.gitignore`. Versions of `jdtls` before 1.64 run on Java 21. Files outside of the source folders of the build are `partial`, and only their syntax is checked.
 
 **Kotlin and C#.** Loading a project runs its build, Gradle or Maven for Kotlin and MSBuild for C#, so Callwake only starts these servers in a [trusted workspace](#trusted-workspaces). `kotlin-lsp` is an alpha version of JetBrains. Its download has the program `intellij-server` in the directory `bin`, and Callwake finds it under both names if its directory is on your `PATH`. Without a Gradle or Maven build, or if that fails, checks are `partial`, because the server then finds no errors at all, and `impact` or `rename` say so instead of answering. Its index takes 0.3 to 0.5 GB of disk space even for a small project. It is kept next to the logs, and deleted 30 days after the last use. The first check of a project may take a minute. A C# server loads the solution of a project. If there are several, `dotnet.defaultSolution` in `.vscode/settings.json` names the one that counts.
 
@@ -218,7 +218,9 @@ Callwake looks for a server in this order:
 
 A server in a trusted project is used even if a preferred one is on `PATH`, unless your configuration names a preset. `callwake doctor` shows which program runs for each language in the current directory and where it was found, and which servers of an untrusted project are left alone. It also names the `callwake` on your `PATH` and the binary of the running daemon if they are not the one you called.
 
-Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server, and so do the worktrees of a repository. A worktree inside of the main checkout, for example in `worktrees/feature`, is not part of a check of the main checkout. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits, a TypeScript server also when a `tsconfig.json` or `jsconfig.json` changes, and one for TypeScript, JavaScript or Python when packages are installed or removed.
+Each workspace is identified by its nearest manifest and its language, so packages in a monorepo get their own server, and so do the worktrees of a repository. The modules of a Gradle or Maven build share one, and so do C# projects that refer to each other, even without a solution. A worktree inside of the main checkout, for example in `worktrees/feature`, is not part of a check of the main checkout. TypeScript and JavaScript share one. The search for a manifest stops at the root of the git repository. A server is restarted when the git branch changes or its process exits, a TypeScript server also when a `tsconfig.json` or `jsconfig.json` changes, and one for TypeScript, JavaScript or Python when packages are installed or removed.
+
+Files outside of the workspace count as well if it uses them: in the same checkout, for example a header next to a C++ project or a library named in `extraPaths` of Pyright, and the other modules of a `go.work`. Without git, these are only the directories that the manifest names.
 
 ### Global configuration
 
@@ -519,6 +521,8 @@ Some servers need up to half a minute to load a project. With the [hooks of Clau
 `callwake check` waits up to 2 seconds for the server to report on an edited file, and longer if Pyright or BasedPyright announces that it is still analyzing. For Rust, the daemon runs `cargo check --all-targets` for the package of the file, up to the limit for loading a project, and no language server is needed. The scope names the package, such as `file src/lib.rs only, compiled with package shop`: packages that use it are not checked. If the run takes longer, the result is `partial`, and the run goes on so that the next call is faster.
 
 For a directory, it checks every source file, for at most 45 seconds. A result that ran out of time is `partial`. Rust files are checked together, one compiler run per Cargo workspace, and the result is only `complete` if each of them belongs to a crate that compiled or has an error itself. If files are left out, because they are not UTF-8 text, are larger than 16 MiB or are links that leave the workspace, the result is `partial` and says why. Checking such a file by itself is an error.
+
+Python files that `include` or `exclude` in `pyrightconfig.json` or `[tool.pyright]` leave out are not checked with their directory, as with `pyright -p .`, and the scope says how many there are. They are if you name them, or a directory with nothing else in it.
 
 Hints, such as an unused variable, are only counted. `--hints` lists them, and the MCP argument is `hints`.
 

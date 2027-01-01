@@ -58,7 +58,11 @@ impl WaitLimits {
 
     pub fn for_diagnostics(&self, language: Language) -> DiagnosticsWait {
         DiagnosticsWait {
-            push: self.push,
+            push: match language {
+                // Runs `go list` first if a file is new or gone, which takes seconds.
+                Language::Go => self.push * 5,
+                _ => self.push,
+            },
             cold_start: self.cold_start(language),
         }
     }

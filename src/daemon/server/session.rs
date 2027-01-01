@@ -1,6 +1,6 @@
 //! A single language server session and how it is started.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::ops::Deref;
@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{lock, DaemonState};
@@ -17,17 +18,19 @@ use crate::daemon::registry::{
     load_repo_config, load_user_config, resolve_server, toolchain_id, SearchPath,
 };
 use crate::daemon::root::{
-    cargo_workspace_root, resolve_workspace_root, GitHeadWatcher, Language, WorkspaceKey,
+    cargo_workspace_root, resolve_workspace_root, watched_dir, GitHeadWatcher, Language,
+    WorkspaceKey,
 };
 use crate::daemon::sync::{
     changed_files, is_relevant, is_tsserver_config, DocumentSyncState, FileChangeType, PendingSync,
     SyncAction, WatchedFileEvent, WorkspaceWatcher,
 };
 use crate::environment::ClientEnv;
-use crate::error::{DaemonError, Result};
+use crate::error::{CallwakeError, DaemonError, Result};
 use crate::ipc::IpcRequest;
 use crate::lsp::client::{ClientUse, LspClient};
 use crate::lsp::csharp::{self, Effect};
+use crate::lsp::python::{self, Sources};
 use crate::lsp::readiness::{QueryScope, ReadinessSignal};
 use crate::lsp::uri::path_to_uri;
 
@@ -97,6 +100,8 @@ pub(super) struct WorkspaceSession {
     pub(super) client: Arc<LspClient>,
     pub(super) preset_id: String,
     pub(super) executable: PathBuf,
+    /// The directory of the project that the server has loaded.
+    root: PathBuf,
     watcher: Option<WorkspaceWatcher>,
     /// Records the branch the server was started on.
     git_head: Option<GitHeadWatcher>,
@@ -109,6 +114,8 @@ pub(super) struct WorkspaceSession {
     config_changed_at: Mutex<Option<Instant>>,
     /// Set once the server was told about a change that [`Self::is_config_outdated`] is about.
     config_outdated: AtomicBool,
+    /// The Go files that a server was told are gone.
+    gone: Mutex<HashSet<PathBuf>>,
 }
 
 /// Use of a session by one request. The session is not evicted until all of them are dropped.
@@ -220,6 +227,11 @@ impl WorkspaceSession {
                 }
             }
         }
+        match language {
+            Language::Python => self.note_libraries(&events, documents),
+            Language::Go => self.note_returned(&events),
+            _ => {}
+        }
         let has_import = self.client.progress().signal() == ReadinessSignal::WorkspaceImport;
         let is_any = |matches: fn(&WatchedFileEvent, bool) -> bool| {
             let mut relevant = events
@@ -252,6 +264,69 @@ impl WorkspaceSession {
             documents.note_change();
         }
         Ok(())
+    }
+
+    /// Notices the Go files among `events` that were gone and are back.
+    ///
+    /// `gopls` looks at a file again some time after it was told that it is gone. If the file is
+    /// back by then, `gopls` takes it for one that was there all along, and keeps the errors about
+    /// the missing package, whatever it is told.
+    fn note_returned(&self, events: &[WatchedFileEvent]) {
+        let mut gone = lock(&self.gone);
+        for event in events {
+            if !matches!(Language::from_path(&event.path), Ok(Language::Go)) {
+                continue;
+            }
+            if event.change_type == FileChangeType::Deleted {
+                gone.insert(event.path.clone());
+            } else if gone.contains(&event.path) {
+                self.config_outdated.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Remembers what a server for Python has to be told about changed `events`, because it takes
+    /// the files for libraries.
+    fn note_libraries(&self, events: &[WatchedFileEvent], documents: &mut DocumentSyncState) {
+        let is_module = |event: &&WatchedFileEvent| Language::from_path(&event.path).is_ok();
+        let mut modules = events.iter().filter(is_module).peekable();
+        if modules.peek().is_none() {
+            return;
+        }
+        let sources = Sources::of(&self.root);
+        for event in modules.filter(|event| !sources.contain(&event.path)) {
+            if event.change_type == FileChangeType::Changed {
+                documents.note_unread(event.path.clone());
+            } else {
+                self.config_outdated.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Returns true if a server for Python will never report on the document at `path` because of
+    /// the order in which it has got to know the files. The session is replaced in that case, and
+    /// this file is the first one in the next.
+    pub(super) async fn is_silent_library(&self, path: &Path, uri: &str) -> Result<bool> {
+        let has_report = || Ok::<_, CallwakeError>(self.client.lock_diagnostics()?.has_push(uri));
+        if self.client.language() != Language::Python
+            || has_report()?
+            || self.documents.lock().await.is_first(path)
+            || Sources::of(&self.root).contain(path)
+        {
+            return Ok(false);
+        }
+        // It answers this once it has analyzed the file.
+        let params = json!({ "textDocument": { "uri": uri } });
+        let answer = self.client.request("textDocument/diagnostic", params).await;
+        let sent_by = Instant::now() + python::REPORT_DELAY;
+        while answer.is_ok() && !has_report()? {
+            if Instant::now() >= sent_by {
+                self.config_outdated.store(true, Ordering::SeqCst);
+                return Ok(true);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(false)
     }
 
     /// Adds the projects to `events` that a C# server has to load again because of the others.
@@ -297,8 +372,13 @@ impl WorkspaceSession {
         &self,
         documents: &mut DocumentSyncState,
     ) -> Result<()> {
-        if self.client.language() == Language::CSharp {
-            return self.open_unread_files(documents).await;
+        match self.client.language() {
+            Language::CSharp => return self.open_unread_files(documents, DISK_READ_DELAY).await,
+            Language::Python => {
+                let delay = python::LIBRARY_DELAY;
+                return self.open_unread_files(documents, delay).await;
+            }
+            _ => {}
         }
         // It answers nothing until it has loaded the project, which may take longer than a request
         // may. Until then, the files stay unread, so that no check is complete.
@@ -312,10 +392,15 @@ impl WorkspaceSession {
         Ok(())
     }
 
-    /// Opens changed files, because the content of an open document counts at once.
-    async fn open_unread_files(&self, documents: &mut DocumentSyncState) -> Result<()> {
+    /// Opens changed files, because the content of an open document counts at once, unless the
+    /// server was told about the last change before `delay` and has read all of them.
+    async fn open_unread_files(
+        &self,
+        documents: &mut DocumentSyncState,
+        delay: Duration,
+    ) -> Result<()> {
         let told_at = self.client.told_at();
-        let has_read_all = told_at.is_none_or(|at| at.elapsed() >= DISK_READ_DELAY);
+        let has_read_all = told_at.is_none_or(|at| at.elapsed() >= delay);
         for path in documents.unread_files() {
             if !has_read_all {
                 let pending = documents.diff_file(&path, Language::from_path(&path)?);
@@ -356,14 +441,15 @@ impl WorkspaceSession {
     }
 
     /// Returns true if the server may work with an old configuration for as long as it runs. For C#,
-    /// see [`Effect::Restart`].
+    /// see [`Effect::Restart`]. A server for Python may not notice that a library is there or gone,
+    /// see also [`Self::is_silent_library`], and one for Go that a file is back.
     ///
     /// `tsserver` reads a file that `tsconfig.json` extends before it starts to watch it, and caches what
     /// it read even if projects are loaded again. If both files are written at the same time, it
     /// may keep an unfinished version, and says nothing about options that are missing or wrong.
     pub(super) fn is_config_outdated(&self) -> bool {
         let language = self.client.language();
-        if language == Language::CSharp {
+        if matches!(language, Language::CSharp | Language::Python | Language::Go) {
             return self.config_outdated.load(Ordering::SeqCst);
         }
         if !matches!(language, Language::TypeScript | Language::JavaScript) {
@@ -542,13 +628,17 @@ impl DaemonState {
             let resolved =
                 resolve_server(language, &root, &global_cfg, repo_cfg.as_ref(), &search)?;
             let roots = project_roots(language, &root)?;
+            let watched_root = match language {
+                Language::Rust => roots.0,
+                _ => watched_dir(&root, language),
+            };
             // Before the server looks at them.
             let dependencies = Dependencies::of(&resolved, language);
             let git_head = GitHeadWatcher::for_workspace(&root);
-            Ok((resolved, git_head, dependencies, roots))
+            Ok((resolved, git_head, dependencies, (watched_root, roots.1)))
         })
         .await?;
-        let (project_root, diagnostics_root) = roots;
+        let (watched_root, diagnostics_root) = roots;
         self.logger.info(
             "daemon:session",
             &format!(
@@ -563,7 +653,7 @@ impl DaemonState {
         // Watch from the start: files may change while the server is loading them. Setting
         // up the watcher walks the whole tree on some platforms.
         let watcher =
-            tokio::task::spawn_blocking(move || WorkspaceWatcher::watch(&project_root).ok());
+            tokio::task::spawn_blocking(move || WorkspaceWatcher::watch(&watched_root).ok());
         // The server itself has to be started from a long-lived runtime thread, because
         // Linux ties its life to the thread that spawned it.
         let client = LspClient::spawn_and_initialize(
@@ -583,11 +673,13 @@ impl DaemonState {
             client: Arc::new(client),
             preset_id: resolved.preset_id,
             executable: resolved.executable,
+            root: key.manifest_root.clone(),
             watcher: watcher.await.unwrap_or_default(),
             git_head,
             dependencies,
             config_changed_at: Mutex::new(None),
             config_outdated: AtomicBool::new(false),
+            gone: Mutex::default(),
             documents: AsyncMutex::new(DocumentSyncState::with_max_open(
                 self.config.max_open_documents,
             )),

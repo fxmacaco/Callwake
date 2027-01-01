@@ -1,10 +1,12 @@
 //! Starts `jdtls`, the language server for Java, and waits for its results.
 //!
-//! It differs from all others in three ways. It is a Java program that comes with a script which
+//! It differs from all others in four ways. It is a Java program that comes with a script which
 //! needs Python, so it is started without that. It loads a project by running its Gradle or Maven
 //! build, together with any annotation processors, so only projects that the user trusts get one. And
 //! it reports without saying on which version of a file, so it is asked instead, see
-//! [`LspClient::settle_java`].
+//! [`LspClient::settle_java`]. Finally, it puts the changes of files that it is told about into a
+//! queue, and answers whatever it is asked in the meantime from what it knew before, see
+//! [`change_mark`].
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,11 +20,18 @@ use crate::lsp::client::LspClient;
 use crate::lsp::data::prepare_data_dir;
 use crate::lsp::diagnostics::DiagnosticItem;
 use crate::lsp::untrusted::check_trust;
-use crate::lsp::uri::display_path;
+use crate::lsp::uri::{display_path, path_to_uri};
 use crate::lsp::verdict::Verdict;
 
-/// Oldest version that the server runs on.
-const MIN_JAVA: u32 = 21;
+/// Oldest version of Java that the server runs on, from the given version of the server on. Its own
+/// script asks for less than it needs.
+const MIN_JAVA: [((u32, u32), u32); 2] = [((0, 0), 21), ((1, 64), 25)];
+
+/// Start of the name of the file that has the version of the server in its name.
+const CORE: &str = "org.eclipse.jdt.ls.core_";
+
+/// Start of the name of a file that does not exist, followed by a number. See [`change_mark`].
+const CHANGE_MARK: &str = ".callwake-change-";
 
 /// Java versions from this one on limit the size of XML files to less than some libraries have.
 const JAVA_WITH_XML_LIMITS: u32 = 24;
@@ -83,9 +92,10 @@ pub fn launch_command(server: &ResolvedServer, root: &Path) -> Result<(PathBuf, 
         args.extend(["-data".to_string(), workspace]);
         return Ok((server.executable.clone(), args));
     };
-    let (java, version) = find_java(server).ok_or_else(|| {
+    let needed = needed_java(&home);
+    let (java, version) = find_java(server, needed).ok_or_else(|| {
         CallwakeError::Config(format!(
-            "jdtls needs Java {MIN_JAVA} or later, which is neither in JAVA_HOME nor in PATH"
+            "jdtls needs Java {needed} or later, which is neither in JAVA_HOME nor in PATH"
         ))
     })?;
     let mut args = vec![
@@ -172,12 +182,29 @@ fn config_dir(home: &Path) -> &'static str {
 
 /// Returns what keeps `server` from starting on this system, if anything.
 pub fn missing_java(server: &ResolvedServer) -> Option<String> {
-    let needs_java = find_home(&server.executable).is_some() && find_java(server).is_none();
-    needs_java.then(|| format!("needs Java {MIN_JAVA} or later, in PATH or JAVA_HOME"))
+    let (home, _) = find_home(&server.executable)?;
+    let needed = needed_java(&home);
+    let is_missing = find_java(server, needed).is_none();
+    is_missing.then(|| format!("needs Java {needed} or later, in PATH or JAVA_HOME"))
 }
 
-/// Finds a Java that is recent enough: the one of the user, or any that is installed next to it.
-fn find_java(server: &ResolvedServer) -> Option<(PathBuf, u32)> {
+/// Returns the oldest version of Java that the server in `home` runs on.
+fn needed_java(home: &Path) -> u32 {
+    let files = fs::read_dir(home.join("plugins")).ok();
+    let version = files.into_iter().flatten().flatten().find_map(|file| {
+        let name = file.file_name().into_string().ok()?;
+        let mut parts = name.strip_prefix(CORE)?.split('.');
+        let mut number = || parts.next()?.parse().ok();
+        Some((number()?, number()?))
+    });
+    let mut newest_first = MIN_JAVA.iter().rev();
+    let known = newest_first.find(|(since, _)| version.is_some_and(|version| version >= *since));
+    known.map_or(MIN_JAVA[0].1, |(_, java)| *java)
+}
+
+/// Finds a Java that is at least as recent as `needed`: the one of the user, or any that is
+/// installed next to it.
+fn find_java(server: &ResolvedServer, needed: u32) -> Option<(PathBuf, u32)> {
     let mut variables = server.environment.iter();
     let java_home = variables.find(|(name, _)| name.eq_ignore_ascii_case("JAVA_HOME"));
     let java_home = java_home.map(|(_, dir)| PathBuf::from(dir).join("bin"));
@@ -192,7 +219,7 @@ fn find_java(server: &ResolvedServer) -> Option<(PathBuf, u32)> {
         let real = fs::canonicalize(&java).ok()?;
         Some((java, java_version(real.parent()?.parent()?)?))
     });
-    if let Some(found) = found.find(|(_, version)| *version >= MIN_JAVA) {
+    if let Some(found) = found.find(|(_, version)| *version >= needed) {
         return Some(found);
     }
     let siblings = dirs
@@ -213,9 +240,7 @@ fn find_java(server: &ResolvedServer) -> Option<(PathBuf, u32)> {
                     continue;
                 };
                 let version = java_version(&home).unwrap_or_default();
-                let best = newest
-                    .as_ref()
-                    .map_or(MIN_JAVA - 1, |(_, version)| *version);
+                let best = newest.as_ref().map_or(needed - 1, |(_, version)| *version);
                 if version > best {
                     newest = Some((java, version));
                 }
@@ -237,14 +262,34 @@ fn java_version(home: &Path) -> Option<u32> {
     digits.parse().ok()
 }
 
+/// Returns the URI of a file next to the project in `root` that never existed. Told after some
+/// changes that it was deleted, the server reports that it has no errors once it has taken in all of
+/// them, because it goes through its queue in order.
+pub fn change_mark(root: &Path, number: u64) -> Result<String> {
+    path_to_uri(
+        &root
+            .parent()
+            .unwrap_or(root)
+            .join(format!("{CHANGE_MARK}{number}")),
+    )
+}
+
+/// Returns the number of a [`change_mark`].
+pub fn marked_change(uri: &str) -> Option<u64> {
+    let (_, name) = uri.rsplit_once('/')?;
+    name.strip_prefix(CHANGE_MARK)?.parse().ok()
+}
+
 impl LspClient {
     /// Waits until the server has taken all changes of files into account. Returns false if that
     /// takes longer than `limit`.
     pub(crate) async fn build_java(&self, limit: Duration) -> Result<bool> {
-        match self
-            .request_within(BUILD_REQUEST, json!(false), limit)
-            .await
-        {
+        let deadline = Instant::now() + limit;
+        if !self.await_marked_changes(deadline).await? {
+            return Ok(false);
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        match self.request_within(BUILD_REQUEST, json!(false), left).await {
             Ok(status) => Ok(status
                 .as_u64()
                 .is_some_and(|status| BUILD_FINISHED.contains(&status))),
@@ -405,14 +450,50 @@ mod tests {
         assert_eq!(java_version(&old), Some(8));
 
         let both = server(tmp.path(), &[&old, &recent]);
-        assert_eq!(find_java(&both), Some((recent_java.clone(), 21)));
+        assert_eq!(find_java(&both, 21), Some((recent_java.clone(), 21)));
+        assert_eq!(find_java(&both, 25), None);
         // Next to one that is too old.
         let only_old = server(tmp.path(), &[&old]);
         let newest_java = java_home(&newest, "25.0.1");
-        assert_eq!(find_java(&only_old), Some((newest_java.clone(), 25)));
+        assert_eq!(find_java(&only_old, 21), Some((newest_java.clone(), 25)));
+        // The one of the user is recent, but not enough for this server.
+        assert_eq!(find_java(&both, 25), Some((newest_java.clone(), 25)));
         let mut with_home = both;
         with_home.environment = vec![("JAVA_HOME".into(), newest.into())];
-        assert_eq!(find_java(&with_home), Some((newest_java, 25)));
+        assert_eq!(find_java(&with_home, 21), Some((newest_java, 25)));
+    }
+
+    #[test]
+    fn newer_servers_need_a_newer_java() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(needed_java(tmp.path()), 21);
+        for (version, java) in [
+            ("1.9.0.202202", 21),
+            ("1.63.0.202610191418", 21),
+            ("1.64.0.202612071418", 25),
+            ("2.0.0", 25),
+        ] {
+            let home = tmp.path().join(version);
+            fs::create_dir_all(home.join("plugins")).unwrap();
+            let core = format!("org.eclipse.jdt.ls.core_{version}.jar");
+            fs::write(home.join("plugins").join(core), "").unwrap();
+            assert_eq!(needed_java(&home), java, "{version}");
+        }
+    }
+
+    #[test]
+    fn marks_are_told_from_files() {
+        let root = Path::new(if cfg!(windows) {
+            "C:\\a b\\shop"
+        } else {
+            "/a b/shop"
+        });
+        let mark = change_mark(root, 12).unwrap();
+        assert!(mark.ends_with("/.callwake-change-12"), "{mark}");
+        assert!(!mark.contains("shop"), "{mark}");
+        assert_eq!(marked_change(&mark), Some(12));
+        assert_eq!(marked_change("file:///a/Shop.java"), None);
+        assert!(change_mark(Path::new(if cfg!(windows) { "C:\\" } else { "/" }), 1).is_ok());
     }
 
     #[test]

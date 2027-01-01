@@ -60,7 +60,7 @@ jobs:
       - name: Set up everything on a clean computer
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = Windows ]; then export JAVA_HOME="$JAVA_HOME_21_X64"; fi
+          if [ "$RUNNER_OS" = Windows ]; then export JAVA_HOME="$JAVA_HOME_25_X64"; fi
           echo "JAVA_HOME=$JAVA_HOME"; ls /Library/Java/JavaVirtualMachines /usr/lib/jvm 2>/dev/null || true
           BIN="$PWD/target/release/callwake"; H="$RUNNER_TEMP/home"; mkdir -p "$H/.cla""ude" "$RUNNER_TEMP/all/src" && cd "$RUNNER_TEMP/all"
           printf '{ "name": "all", "private": true }\n' > package.json
@@ -84,28 +84,39 @@ jobs:
         shell: bash
         run: |
           for log in ~/.cache/callwake/logs/callwake.log "$LOCALAPPDATA/callwake/logs/callwake.log"; do [ -f "$log" ] && tail -80 "$log" | cut -c1-1500; done
-          find ~/.cache/callwake/jdtls "$LOCALAPPDATA/callwake/jdtls" -name '*.log' 2>/dev/null | while read f; do echo "== $f"; tail -60 "$f"; done
+          find ~/.cache/callwake/jdtls "$LOCALAPPDATA/callwake/jdtls" -name '*.log' 2>/dev/null | while read -r f; do echo "== $f"; tail -60 "$f"; done
 
   truth:
-    if: false
     name: Compare ${{ matrix.only }} (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-15]
-        only: ["rust,typescript,python", csharp, kotlin]
+        only: ["rust,typescript", "python,go", csharp, kotlin, java]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build
         run: cargo build --release --locked
-      - name: Install servers for Rust, TypeScript and Python
-        if: startsWith(matrix.only, 'rust')
+      - name: Install servers for Rust, TypeScript, Python and Go
+        if: contains(matrix.only, ',')
         run: |
           rustup component add rust-analyzer
           npm install --prefix "$RUNNER_TEMP/npm" typescript@6 typescript-language-server pyright
           echo "$RUNNER_TEMP/npm/node_modules/.bin" >> "$GITHUB_PATH"
+          GOBIN="$RUNNER_TEMP/go" go install golang.org/x/tools/gopls@v0.25.0
+          echo "$RUNNER_TEMP/go" >> "$GITHUB_PATH"; go version
+      - name: Install the server for Java
+        if: matrix.only == 'java'
+        run: |
+          file=jdt-language-server-1.64.0-202612071418.tar.gz
+          mkdir -p "$RUNNER_TEMP/jdtls" && cd "$RUNNER_TEMP"
+          curl -fsSL "https://download.eclipse.org/jdtls/milestones/1.64.0/$file" -o "$file"
+          test "$(shasum -a 256 "$file" | cut -d' ' -f1)" = 3621cbc4649c676873676bfde8bcf07bf3ed08da19e04bd98ab8aff5debdf6fd
+          tar -xzf "$file" -C jdtls; echo "$RUNNER_TEMP/jdtls/bin" >> "$GITHUB_PATH"
+          if [ "$RUNNER_OS" = Linux ]; then home=$JAVA_HOME_25_X64; else home=$JAVA_HOME_25_arm64; fi
+          ls -d "$home"; echo "$home/bin" >> "$GITHUB_PATH"; echo "JAVA_HOME=$home" >> "$GITHUB_ENV"
       - name: Install the server for C#
         if: matrix.only == 'csharp'
         run: |
@@ -123,16 +134,19 @@ jobs:
         run: |
           base=https://download.jetbrains.com/language-server/kotlin-server/271.6135.0
           if [ "$RUNNER_OS" = Linux ]; then file=kotlin-server-271.6135.0.tar.gz; else file=kotlin-server-271.6135.0-aarch64.sit; fi
-          mkdir -p "$RUNNER_TEMP/kt" "$RUNNER_TEMP/wrapper" && cd "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/kt" && cd "$RUNNER_TEMP"
           curl -fsSL "$base/$file" -o "$file"; curl -fsSL "$base/$file.sha256" -o "$file.sha256"
           want=$(cut -d' ' -f1 "$file.sha256"); have=$(shasum -a 256 "$file" | cut -d' ' -f1); test "$want" = "$have"
           if [ "$RUNNER_OS" = Linux ]; then tar -xzf "$file" -C kt; else unzip -q "$file" -d kt; fi
           server=$(find kt -name intellij-server -type f | head -1); ls -l "$server"
           echo "$RUNNER_TEMP/$(dirname "$server")" >> "$GITHUB_PATH"
-          java -version; cd wrapper; touch settings.gradle
+      - name: Install Gradle
+        if: matrix.only == 'kotlin' || matrix.only == 'java'
+        run: |
+          java -version; mkdir -p "$RUNNER_TEMP/wrapper" && cd "$RUNNER_TEMP/wrapper" && touch settings.gradle
           curl -fsSL https://services.gradle.org/distributions/gradle-9.8.2-bin.zip -o g.zip && unzip -q g.zip && ./gradle-9.8.2/bin/gradle wrapper --gradle-version 9.8.2 -q && ./gradlew --version
       - name: Compare
-        run: node scripts/truth-harness.mjs --bin target/release/callwake --only "${{ matrix.only }}" --runs 96 --rounds 10 --workers 2 --json truth.json | tee truth.txt; exit "${PIPESTATUS[0]}"
+        run: node scripts/truth-harness.mjs --bin target/release/callwake --only "${{ matrix.only }}" --runs 90 --rounds 10 --workers 2 --json truth.json | tee truth.txt; exit "${PIPESTATUS[0]}"
       - name: What went wrong
         if: failure()
         run: node -e 'console.log(JSON.stringify(JSON.parse(require("fs").readFileSync("truth.json")), null, 1).slice(0, 9000))'; ls -d /tmp/idea-system* "${TMPDIR:-/tmp}"/idea-system* 2>/dev/null | wc -l

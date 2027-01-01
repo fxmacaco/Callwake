@@ -33,7 +33,7 @@ use crate::lsp::untrusted::{
     check_trust, initialization_options, python_problem, typescript_problem,
 };
 use crate::lsp::uri::{normalize_uri, path_str_to_uri, uri_to_path};
-use crate::lsp::{clangd, java, kotlin};
+use crate::lsp::{clangd, csharp, java, kotlin};
 
 /// Hard frame size cap (64 MB) for incoming and outgoing LSP JSON-RPC messages.
 pub const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -83,6 +83,13 @@ const HANG_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How often to look for a sign of life from a server that may be hung.
 const SILENCE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Time in which the last words of a server that has ended are read.
+const COMPLAINT_DELAY: Duration = Duration::from_millis(500);
+
+/// Lines and characters to repeat of what a server says that cannot start.
+const MAX_COMPLAINTS: usize = 3;
+const MAX_COMPLAINT_CHARS: usize = 300;
 
 /// Command of the TypeScript servers that passes a request on to `tsserver`.
 const TSSERVER_REQUEST_COMMAND: &str = "typescript.tsserverRequest";
@@ -475,6 +482,13 @@ struct Connection {
     offered_edit: Mutex<Option<Value>>,
     /// See [`LspClient::told_at`].
     told_at: Mutex<Option<Instant>>,
+    /// Number of times that a server with a queue was told about changes, see
+    /// [`java::change_mark`].
+    marks_sent: AtomicU64,
+    /// The latest of them that it has reached.
+    mark_reached: watch::Sender<u64>,
+    /// The first lines that the server wrote to its error output.
+    complaints: Mutex<Vec<String>>,
     /// Why the server is gone, once it is.
     exit: watch::Sender<Option<ServerExit>>,
     /// Makes [`supervise`] end the processes at once.
@@ -610,6 +624,27 @@ impl Connection {
         Err(CallwakeError::ServerExited(
             "connection already closed".into(),
         ))
+    }
+
+    /// Remembers a line that the server wrote to its error output, if it is one of the first.
+    fn note_complaint(&self, line: &str) {
+        if let Ok(mut complaints) = self.complaints.lock() {
+            // Every `jdtls` begins with such lines.
+            if complaints.len() < MAX_COMPLAINTS && !line.starts_with("WARNING:") {
+                complaints.push(line.to_string());
+            }
+        }
+    }
+
+    /// Returns what the server had to complain about when it started.
+    fn complaints(&self) -> String {
+        let lines = self.complaints.lock().map(|lines| lines.join(" "));
+        let mut text = lines.unwrap_or_default();
+        if let Some((end, _)) = text.char_indices().nth(MAX_COMPLAINT_CHARS) {
+            text.truncate(end);
+            text.push_str("...");
+        }
+        text
     }
 
     fn signal_activity(&self) {
@@ -872,7 +907,7 @@ impl LspClient {
         hang_limit: Duration,
         logger: FileLogger,
     ) -> Result<Self> {
-        let (options, (program, args), withheld) = {
+        let (options, (program, args), dotnet_root, withheld) = {
             let server = server.clone();
             let root = workspace_root.to_path_buf();
             tokio::task::spawn_blocking(move || {
@@ -882,6 +917,10 @@ impl LspClient {
                         _ => initialization_options(&server, language)?,
                     },
                     launch_command(&server, &root)?,
+                    match language {
+                        Language::CSharp => csharp::missing_root(&server),
+                        _ => None,
+                    },
                     server.withheld(),
                 ))
             })
@@ -893,6 +932,9 @@ impl LspClient {
         cmd.env_clear().envs(server.environment.iter().cloned());
         if let Some(path) = &server.path_env {
             cmd.env("PATH", path);
+        }
+        if let Some(root) = dotnet_root {
+            cmd.env(csharp::ROOT_ENV, root);
         }
         cmd.args(&args)
             .current_dir(workspace_root)
@@ -922,6 +964,9 @@ impl LspClient {
         let connection = Arc::new(Connection {
             offered_edit: Mutex::default(),
             told_at: Mutex::default(),
+            marks_sent: AtomicU64::new(0),
+            mark_reached: watch::Sender::new(0),
+            complaints: Mutex::default(),
             exit: watch::Sender::new(None),
             kill: Notify::new(),
             outbox,
@@ -971,7 +1016,8 @@ impl LspClient {
         // Dedicated async stderr drain task -> writes exclusively to FileLogger (never stdout).
         let stderr_logger = logger.clone();
         let preset_tag = server.preset_id.clone();
-        tokio::spawn(async move {
+        let complaints = Arc::clone(&connection);
+        let errors_read = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut line = String::new();
             loop {
@@ -982,6 +1028,7 @@ impl LspClient {
                         let msg = line.trim();
                         if !msg.is_empty() {
                             stderr_logger.info(&format!("lsp:{preset_tag}:stderr"), msg);
+                            complaints.note_complaint(msg);
                         }
                     }
                 }
@@ -1042,18 +1089,24 @@ impl LspClient {
             is_c_project: OnceLock::new(),
         };
 
-        let init_result =
-            client
-                .initialize(workspace_root, options)
-                .await
-                .map_err(|err| match err {
-                    // A server that cannot even start is a hard failure, not a session to retry.
-                    CallwakeError::ServerExited(reason) => CallwakeError::Protocol(format!(
-                        "language server '{}' exited during initialization: {reason}",
-                        server.executable.display()
-                    )),
-                    other => other,
-                })?;
+        let init_result = match client.initialize(workspace_root, options).await {
+            // A server that cannot even start is a hard failure, not a session to retry.
+            Err(CallwakeError::ServerExited(reason)) => {
+                // Usually, it has said why.
+                let _ = timeout(COMPLAINT_DELAY, errors_read).await;
+                let complaints = client.connection.complaints();
+                let reason = if complaints.is_empty() {
+                    reason.to_string()
+                } else {
+                    complaints
+                };
+                return Err(CallwakeError::Protocol(format!(
+                    "language server '{}' exited during initialization: {reason}",
+                    server.executable.display()
+                )));
+            }
+            result => result?,
+        };
         client.capabilities = ServerCapabilities::from_initialize_result(&init_result);
         if client.progress().signal() == ReadinessSignal::OnDemand {
             let version = init_result["serverInfo"]["version"].as_str();
@@ -1472,15 +1525,16 @@ impl LspClient {
         if changes.is_empty() {
             return Ok(());
         }
-        let entries: Vec<Value> = changes
+        let entry = |uri: &str, kind: FileChangeType| json!({ "uri": uri, "type": kind as u8 });
+        let mut entries: Vec<Value> = changes
             .iter()
-            .map(|(uri, kind)| {
-                json!({
-                    "uri": uri,
-                    "type": *kind as u8
-                })
-            })
+            .map(|(uri, kind)| entry(uri, *kind))
             .collect();
+        if self.progress().signal() == ReadinessSignal::ServiceReady {
+            let number = self.connection.marks_sent.fetch_add(1, Ordering::SeqCst) + 1;
+            let mark = java::change_mark(&self.diagnostics_root, number)?;
+            entries.push(entry(&mark, FileChangeType::Deleted));
+        }
         if let Ok(mut at) = self.connection.told_at.lock() {
             *at = Some(Instant::now());
         }
@@ -1489,6 +1543,24 @@ impl LspClient {
             json!({ "changes": entries }),
         )
         .await
+    }
+
+    /// Waits until a server with a queue has taken in all changes that it was told about. Returns
+    /// false if that takes until `deadline`.
+    pub(crate) async fn await_marked_changes(&self, deadline: Instant) -> Result<bool> {
+        let latest = self.connection.marks_sent.load(Ordering::SeqCst);
+        let mut reached = self.connection.mark_reached.subscribe();
+        let mut exit = self.connection.exit.subscribe();
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            reached = timeout(left, reached.wait_for(|number| *number >= latest)) => {
+                Ok(reached.is_ok())
+            }
+            _ = exit.wait_for(Option::is_some) => {
+                self.connection.ensure_alive()?;
+                Ok(false)
+            }
+        }
     }
 
     /// Sends an LSP 3.17 pull diagnostic request (`textDocument/diagnostic`) and records
@@ -2184,6 +2256,11 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
             let Some(raw_uri) = params.get("uri").and_then(Value::as_str) else {
                 return;
             };
+            if let Some(number) = java::marked_change(raw_uri) {
+                let latest = &connection.mark_reached;
+                latest.send_modify(|reached| *reached = number.max(*reached));
+                return;
+            }
             let canonical_uri = normalize_uri(raw_uri).unwrap_or_else(|_| raw_uri.to_string());
             let version = params.get("version").and_then(Value::as_i64);
             let items = params

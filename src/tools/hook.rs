@@ -224,6 +224,7 @@ mod tests {
                 files_checked: 1,
                 files_total: 1,
                 package: Some("shop".to_string()),
+                files_excluded: 0,
             }),
             ..DiagnosticsSummary::default()
         };
