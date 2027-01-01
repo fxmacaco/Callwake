@@ -151,7 +151,12 @@ impl History {
         create_private_dir(&self.dir)?;
         let now = SystemTime::now();
         let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
-        let mut time = since.as_millis();
+        // After all others, even if the clock was set back or they were made in the same moment.
+        let files = self.files();
+        let newest = files.last().and_then(|file| file.file_stem()?.to_str());
+        let newest = newest.and_then(|name| name.parse::<u128>().ok());
+        let after = newest.map_or(0, |newest| newest.saturating_add(1));
+        let mut time = since.as_millis().max(after);
         let mut file = loop {
             let path = self.dir.join(format!("{time:015}.json"));
             match fs::OpenOptions::new()
@@ -390,6 +395,26 @@ mod tests {
         project.undo().unwrap();
         let texts = ["a.ts", "b.ts", "c.ts"].map(|name| project.read(name));
         assert_eq!(texts, [Some("a".into()), Some("b".into()), None]);
+    }
+
+    #[test]
+    fn the_order_of_changes_does_not_depend_on_the_clock() {
+        let project = Project::new();
+        let first = project.change("a.ts", "1", "2");
+        project.apply("first", vec![first], vec![]);
+        // The clock is set back after that.
+        let file = project.history.files().remove(0);
+        let time: u128 = file.file_stem().unwrap().to_str().unwrap().parse().unwrap();
+        let later = file.with_file_name(format!("{:015}.json", time + 3_600_000));
+        fs::rename(file, later).unwrap();
+        for (label, old, new) in [("second", "2", "3"), ("third", "3", "4")] {
+            let change = project.change("a.ts", old, new);
+            project.apply(label, vec![change], vec![]);
+        }
+        for label in ["third", "second", "first"] {
+            assert_eq!(project.undo().unwrap().change, label);
+        }
+        assert_eq!(project.read("a.ts").as_deref(), Some("1"));
     }
 
     #[test]

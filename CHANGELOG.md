@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - On macOS, a directory that was created and moved away at once could leave its files behind for the language server, which was told last that they had been created or changed. What is on the disk now decides, in whatever order the system reports it.
 - If macOS reported the end of a directory before that of the directories in it, the language server was started again for no reason, and the next check took longer.
+- On macOS, a check right after Callwake started to watch a project could in rare cases miss a change of another file that was made just before.
+- `callwake undo` refused to take back a change if the clock of the computer had been set back since the one before it.
 
 ## [1.2.0] - 2027-01-01
 

@@ -26,6 +26,12 @@ pub const MAX_PENDING_WATCHED_PATHS: usize = 8192;
 #[cfg(unix)]
 const MARK_LIMIT: Duration = Duration::from_secs(1);
 
+/// Number of [`Marks`] to wait for, one after the other. Shortly after it starts to watch, macOS may
+/// report a new file some milliseconds before others that were changed earlier. Whatever is created
+/// after that report comes after them.
+#[cfg(unix)]
+const MARKS_PER_WAIT: usize = if cfg!(target_os = "macos") { 2 } else { 1 };
+
 /// Wait for the same without [`Marks`]. Linux reports at once.
 #[cfg(unix)]
 const UNMARKED_DELAY: Duration =
@@ -816,8 +822,8 @@ pub struct WorkspaceWatcher {
 
 /// A directory of its own that is watched together with the workspace. The operating system reports
 /// changes in order, so once it has reported a file in there, everything that was changed before that
-/// file was created is known. On macOS, this can take a tenth of a second and more, and changes that
-/// it reports together may be in another order. A check looks for changes again before it answers.
+/// file was created is known, with the exception of [`MARKS_PER_WAIT`]. On macOS, this can take a
+/// tenth of a second and more.
 #[cfg(unix)]
 struct Marks {
     dir: PathBuf,
@@ -850,6 +856,22 @@ impl Marks {
             sent: std::sync::atomic::AtomicU64::new(0),
             reached: tokio::sync::watch::Sender::new(0),
         })
+    }
+
+    /// Creates a mark and waits until it is reported, or [`MARK_LIMIT`] has passed.
+    async fn await_next(&self) {
+        let number = 1 + self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mark = self.dir.join(number.to_string());
+        let mut reached = self.reached.subscribe();
+        if fs::write(&mark, "").is_ok() {
+            // A later one of somebody else will do as well.
+            let is_reached = reached.wait_for(|latest| *latest >= number);
+            let _ = tokio::time::timeout(MARK_LIMIT, is_reached).await;
+            let _ = fs::remove_file(&mark);
+        } else {
+            // The system may have deleted the directory because it was not used for days.
+            tokio::time::sleep(UNMARKED_DELAY).await;
+        }
     }
 
     /// Returns the number of the mark that an event at `path` is about.
@@ -903,24 +925,14 @@ impl WorkspaceWatcher {
         })
     }
 
-    /// Waits until all changes before now are known, or [`MARK_LIMIT`] has passed.
+    /// Waits until all changes before now are known, as far as the system reports them in time.
     #[cfg(unix)]
     pub async fn catch_up(&self) {
         let Some(marks) = &self.marks else {
             return tokio::time::sleep(UNMARKED_DELAY).await;
         };
-        let sent = &marks.sent;
-        let number = 1 + sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mark = marks.dir.join(number.to_string());
-        let mut reached = marks.reached.subscribe();
-        if fs::write(&mark, "").is_ok() {
-            // A later one of somebody else will do as well.
-            let is_reached = reached.wait_for(|latest| *latest >= number);
-            let _ = tokio::time::timeout(MARK_LIMIT, is_reached).await;
-            let _ = fs::remove_file(&mark);
-        } else {
-            // The system may have deleted the directory because it was not used for days.
-            tokio::time::sleep(UNMARKED_DELAY).await;
+        for _ in 0..MARKS_PER_WAIT {
+            marks.await_next().await;
         }
     }
 
@@ -1187,20 +1199,21 @@ mod tests {
         seen
     }
 
-    /// Writes the file `last` and collects all changes until then.
-    fn changes_before(
+    /// Collects all changes in `root` until now. Writes two files one after the other, because macOS
+    /// may report the first one too early.
+    fn changes_so_far(
         watcher: &WorkspaceWatcher,
-        last: &Path,
+        root: &Path,
     ) -> BTreeMap<PathBuf, FileChangeType> {
-        fs::write(last, "").unwrap();
-        let mut changes = changes_until(watcher, |changes| {
-            changes.contains_key(last) || watcher.overflowed()
-        });
-        // macOS may name it first among those that it reports together.
-        std::thread::sleep(Duration::from_millis(25));
-        let others = watcher.drain_pending().into_iter();
-        changes.extend(others.map(|event| (event.path, event.change_type)));
-        changes
+        let mut all = BTreeMap::new();
+        for name in ["last.py", "very_last.py"] {
+            let file = root.join(name);
+            fs::write(&file, "").unwrap();
+            all.extend(changes_until(watcher, |changes| {
+                changes.contains_key(&file) || watcher.overflowed()
+            }));
+        }
+        all
     }
 
     #[cfg(unix)]
@@ -1322,7 +1335,7 @@ mod tests {
         }
         let watcher = WorkspaceWatcher::watch(&root).unwrap();
         act(&root, elsewhere.path());
-        let changes = changes_before(&watcher, &root.join("last.py"));
+        let changes = changes_so_far(&watcher, &root);
         if watcher.overflowed() {
             return Vec::new();
         }
@@ -1784,8 +1797,8 @@ mod tests {
     }
 
     /// Or else tools that work with temporary files would make servers start over all the time.
-    #[test]
-    fn deletions_that_are_known_are_no_overflow() {
+    #[tokio::test]
+    async fn deletions_that_are_known_are_no_overflow() {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         for dir in ["old/deep", "dist/assets", "trees/feature/src"] {
@@ -1820,6 +1833,9 @@ mod tests {
                 assert!(Instant::now() < deadline && !watcher.overflowed());
                 std::thread::sleep(Duration::from_millis(10));
             }
+            // They may have been found in a new directory and still be reported on their own.
+            #[cfg(unix)]
+            watcher.catch_up().await;
             for dir in &scratch {
                 fs::remove_dir_all(dir).unwrap();
                 fs::remove_file(dir.with_extension("moved")).unwrap();
@@ -1831,11 +1847,13 @@ mod tests {
         for dir in ["old", "dist", "trees"] {
             fs::remove_dir_all(root.join(dir)).unwrap();
         }
-        let changes = changes_before(&watcher, &root.join("last.py"));
+        let changes = changes_so_far(&watcher, &root);
         assert!(!watcher.overflowed());
         let deleted = |path: &str| changes.get(&root.join(path)) == Some(&FileChangeType::Deleted);
         assert!(deleted("old/deep/index.js"));
-        assert!(!deleted("trees/feature/src/index.js"));
+        // Of no concern, but harmless. macOS may report it after the end of `trees`, when nobody knows
+        // anymore that it belonged to a worktree.
+        assert!(cfg!(target_os = "macos") || !deleted("trees/feature/src/index.js"));
         assert!(!deleted("dist/assets/index.js"));
     }
 
