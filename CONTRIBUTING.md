@@ -36,6 +36,13 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
 
+If you change diagnostics, synchronization or how a language server is used, also compare the answers with a real compiler. This writes errors into small projects on purpose and looks for any that Callwake misses ([how it works](docs/TESTING.md)):
+
+```bash
+cargo build --release --locked
+node scripts/truth-harness.mjs --only rust,typescript,python
+```
+
 ### Engineering Standards
 
 - **Zero `unwrap()` / `expect()` in production paths**: Return structured `thiserror` error types and handle edge cases explicitly.
@@ -50,4 +57,4 @@ cargo test --all-targets
 - Keep PRs focused on a single concern and include unit tests covering new behavior or bug fixes.
 - Ensure `.github/scripts/check-hygiene.sh` passes before opening a PR.
 - Run `cargo deny check` when you change dependencies (`cargo install cargo-deny --locked`). CI runs it on every pull request.
-- Describe changes that users notice under `[Unreleased]` in `CHANGELOG.md`.
+- Describe changes that users notice under `[Unreleased]` in `CHANGELOG.md`, and bring the README and the pages in `docs/` up to date with them.

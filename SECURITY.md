@@ -5,10 +5,10 @@
 | Version | Supported |
 | --- | --- |
 | `main` | Yes. Fixes are made here first |
-| Latest release | Yes, once there is one |
+| [Latest release](https://github.com/fxmacaco/callwake/releases/latest) | Yes |
 | Anything older | No |
 
-`callwake --version` prints your version. Reinstall from an updated checkout to get the latest one.
+`callwake --version` prints your version, and `callwake update` installs the latest one. If you built Callwake yourself, update the checkout and install it again.
 
 ## Reporting a Vulnerability
 
@@ -30,7 +30,8 @@ We aim to acknowledge reports within 48 hours and coordinate a fix before public
 - **No secrets for the daemon or language servers:** They get a short list of known variables, without tokens, keys, passwords or SSH variables. See [Environment](docs/SECURITY.md#environment).
 - **Files stay inside the workspace:** Paths that leave it are rejected, including links, junctions and network paths, and files above 16 MiB are not read. See [Files](docs/SECURITY.md#files).
 - **One channel per user:** A Unix socket or named pipe that only your user can open. See [Local IPC](docs/SECURITY.md#local-ipc).
-- **Zero telemetry:** Only `update`, `doctor` and `ui` connect to a server, always GitHub, and `CALLWAKE_NO_UPDATE_CHECK=1` turns off the daily check of the last two. The dashboard only listens on `127.0.0.1`. See [Network](docs/SECURITY.md#network).
+- **Zero telemetry:** Only `update`, `doctor` and `ui` connect to GitHub, and `CALLWAKE_NO_UPDATE_CHECK=1` turns off the daily check of the last two. `setup` downloads language servers from their makers, after it has asked. The dashboard only listens on `127.0.0.1`. See [Network](docs/SECURITY.md#network).
 - **Verifiable releases:** Archives carry a signed attestation of the workflow and tag that built them. See [Releases](docs/SECURITY.md#releases).
+- **Code only changes when asked:** `rename`, `move`, `delete`, `check --fix` and `undo` are the only commands that change source code. If a change leads to new errors, all files get their old content back. See [Files](docs/SECURITY.md#files).
 
 Language servers are not sandboxed. `rust-analyzer`, for example, runs build scripts and procedural macros, so open an untrusted Rust project with the same care as in an editor.

@@ -70,9 +70,32 @@ pub fn initialization_options(server: &ResolvedServer, language: Language) -> Re
             }
         }
         Language::C | Language::Cpp => return Ok(clangd::initialization_options(server)),
-        Language::Rust | Language::Go | Language::Java => {}
+        Language::Rust | Language::Go | Language::Java | Language::Kotlin | Language::CSharp => {}
     }
     Ok(options)
+}
+
+/// Returns what a server runs to load a project, if that can be any program.
+fn build_of(preset: &str) -> Option<&'static str> {
+    match preset {
+        "jdtls" | "kotlin-lsp" => Some("Gradle or Maven build"),
+        "roslyn-language-server" | "csharp-ls" => Some("build files (MSBuild)"),
+        _ => None,
+    }
+}
+
+/// Fails unless the user trusts the project, if the server runs its build.
+pub fn check_trust(server: &ResolvedServer) -> Result<()> {
+    let build = server.known_preset_id().and_then(build_of);
+    let is_trusted = server.trust.as_ref().is_none_or(WorkspaceTrust::is_trusted);
+    match build {
+        Some(build) if !is_trusted => Err(CallwakeError::Config(format!(
+            "{} runs the {build} of a project to load it, so it only starts for projects in \
+             trusted_workspaces of the global configuration",
+            server.preset_id
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// Finds the TypeScript package that is installed next to `server`.

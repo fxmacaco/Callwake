@@ -6,14 +6,14 @@ body:
     id: language
     attributes:
       label: Language & LSP server
-      placeholder: "e.g. Zig (zls), C/C++ (clangd), Elixir (expert)"
+      placeholder: "e.g. Zig (zls), Ruby (ruby-lsp), Elixir (expert)"
     validations:
       required: true
   - type: input
     id: manifests
     attributes:
       label: Workspace root markers
-      placeholder: "e.g. build.zig, compile_commands.json, mix.exs"
+      placeholder: "e.g. build.zig, Gemfile, mix.exs"
     validations:
       required: true
   - type: textarea

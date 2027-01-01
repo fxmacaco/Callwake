@@ -161,6 +161,7 @@ pub async fn execute_delete(
         let judge = Judge {
             backend,
             workspace_root: &root,
+            label: format!("delete {} from {}", uses.name, display(&file)),
             normalize: &str::to_string,
             tolerates: is_about_unused,
         };

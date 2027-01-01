@@ -15,7 +15,7 @@ use callwake::lsp::diagnostics::DiagnosticsSummary;
 use callwake::lsp::verdict::CheckStatus;
 use callwake::tools::check::format_check_text;
 use serde_json::{json, Value};
-use support::{context_of, edit_of, run_claude_hook, wait_until, Cli, Daemon, Workspace};
+use support::{context_of, edit_of, run_claude_hook, wait_until, Cli, Daemon, Mcp, Workspace};
 use tempfile::TempDir;
 
 const TESTS: &[(&str, fn())] = &[
@@ -125,6 +125,14 @@ const TESTS: &[(&str, fn())] = &[
         claude_is_held_back_for_files_written_by_commands_too,
     ),
     (
+        "claude_is_only_held_back_for_errors_that_it_has_caused",
+        claude_is_only_held_back_for_errors_that_it_has_caused,
+    ),
+    (
+        "claude_gets_an_outline_before_it_reads_a_long_file",
+        claude_gets_an_outline_before_it_reads_a_long_file,
+    ),
+    (
         "rename_changes_all_files_and_nothing_else",
         rename_changes_all_files_and_nothing_else,
     ),
@@ -140,6 +148,18 @@ const TESTS: &[(&str, fn())] = &[
     (
         "code_is_found_by_its_name_and_its_users",
         code_is_found_by_its_name_and_its_users,
+    ),
+    (
+        "one_call_can_ask_for_several_names_and_files",
+        one_call_can_ask_for_several_names_and_files,
+    ),
+    (
+        "the_last_changes_can_be_taken_back",
+        the_last_changes_can_be_taken_back,
+    ),
+    (
+        "imports_are_only_corrected_if_that_is_clear_and_right",
+        imports_are_only_corrected_if_that_is_clear_and_right,
     ),
     (
         "review_tells_what_uncommitted_changes_do",
@@ -844,7 +864,7 @@ fn claude_hook_only_speaks_about_files_it_can_check() {
     assert_eq!(workspace.count("initialize"), 0);
 
     // A hook that is set up wrong must not look like one that has nothing to say.
-    let before = json!({ "hook_event_name": "PreToolUse", "tool_input": { "file_path": "a.ts" } });
+    let before = json!({ "hook_event_name": "PreCompact", "tool_input": { "file_path": "a.ts" } });
     for (event, expected) in [
         ("not JSON".to_string(), "from Claude Code"),
         (String::new(), "from Claude Code"),
@@ -885,7 +905,8 @@ fn claude_does_not_finish_with_errors_in_files_that_depend_on_its_edits() {
     let stop = |is_active| answer_to(&cli, &workspace, "Stop", is_active);
     assert_eq!(answer_to(&cli, &workspace, "UserPromptSubmit", false), None);
     assert_eq!(stop(false), None);
-    assert_eq!(workspace.count("initialize"), 0);
+    // The server may already be starting, but there is nothing to check.
+    assert_eq!(workspace.count("textDocument/diagnostic"), 0);
 
     let edit = |file: &Path| run_claude_hook(cli.command(&["hook", "--claude"]), &edit_of(file));
     let context = context_of(&edit(&lib));
@@ -933,6 +954,103 @@ fn claude_is_held_back_for_files_written_by_commands_too() {
     assert_eq!(answer_to(&cli, &workspace, "Stop", true), None);
 }
 
+/// Runs the hook that comes before Claude uses a tool, and returns its answer, if any.
+#[track_caller]
+fn before(cli: &Cli, tool: &str, input: Value) -> Option<Value> {
+    let event = json!({
+        "session_id": "s",
+        "hook_event_name": "PreToolUse",
+        "tool_name": tool,
+        "tool_input": input,
+    });
+    let hook = run_claude_hook(cli.command(&["hook", "--claude"]), &event.to_string());
+    assert_eq!(hook.status.code(), Some(0), "{hook:?}");
+    assert!(hook.stderr.is_empty(), "{hook:?}");
+    (!hook.stdout.is_empty()).then(|| serde_json::from_slice(&hook.stdout).expect("JSON answer"))
+}
+
+fn claude_is_only_held_back_for_errors_that_it_has_caused() {
+    let workspace = Workspace::new("analyzes-text");
+    let lib = workspace.write("lib.ts", "export const a = 1;\n");
+    let old = "import { a } from './lib';\nexport const broken = a;\n";
+    let main = workspace.write("main.ts", old);
+    let cli = Cli::new(&workspace);
+    // An edit does not wait for long, and the server may have to start first.
+    assert!(cli.run(&["outline", "lib.ts"]).status.success());
+    std::thread::sleep(Duration::from_millis(50));
+    let stop = |is_active| answer_to(&cli, &workspace, "Stop", is_active);
+    let edit = |file: &Path, text: &str| {
+        let input = json!({ "file_path": file, "old_string": "a", "new_string": "b" });
+        assert_eq!(before(&cli, "Edit", input), None);
+        fs::write(file, text).expect("write file");
+        context_of(&run_claude_hook(
+            cli.command(&["hook", "--claude"]),
+            &edit_of(file),
+        ))
+    };
+    assert_eq!(answer_to(&cli, &workspace, "UserPromptSubmit", false), None);
+    edit(&lib, "export const a = 2;\n");
+    let answer = stop(false).expect("an answer");
+    assert_eq!(answer.get("decision"), None, "{answer}");
+    let message = answer["systemMessage"].as_str().expect("message");
+    assert!(message.contains("1 error in files"), "{message}");
+    assert!(message.contains("was there before"), "{message}");
+
+    // The user hears of it once.
+    let context = edit(&main, &format!("{old}// more\n"));
+    assert!(context.contains("no new errors in main.ts"), "{context}");
+    assert!(context.contains("1 more, there before"), "{context}");
+    assert_eq!(stop(false), None);
+
+    // Nobody has looked at the new file before, so it is Claude who has written the error.
+    let new = workspace.root().join("new.ts");
+    let context = edit(&new, "export const broken = 1;\n");
+    assert!(context.contains(": 1 error in new.ts"), "{context}");
+    let context = edit(&new, "export const broken = 2;\n");
+    assert!(context.contains(": 1 error in new.ts"), "{context}");
+    let reason = stop(false).expect("an answer")["reason"].to_string();
+    assert!(reason.contains("1 error in files"), "{reason}");
+    assert!(reason.contains("new.ts"), "{reason}");
+
+    // The user sends a message in the meantime, after which the error is still not an old one.
+    assert_eq!(answer_to(&cli, &workspace, "UserPromptSubmit", false), None);
+    edit(&new, "export const broken = 3;\n");
+    let reason = stop(false).expect("an answer")["reason"].to_string();
+    assert!(reason.contains("new.ts"), "{reason}");
+
+    // What a command does first cannot be told from what was there before.
+    let other = workspace.write("other.ts", "export const broken = 1;\n");
+    let context = edit(&other, "export const broken = 2;\n");
+    assert!(context.contains(": 1 error in other.ts"), "{context}");
+}
+
+fn claude_gets_an_outline_before_it_reads_a_long_file() {
+    let workspace = Workspace::new("analyzes-text");
+    let line = "  // a comment that says nothing new about the function\n";
+    let body = line.repeat(300);
+    let long = format!("function first() {{\n{body}}}\nfunction second() {{\n{body}}}\n");
+    let long = workspace.write("long.ts", &long);
+    let short = workspace.write("short.ts", "function first() {\n}\n");
+    let cli = Cli::new(&workspace);
+    let read = |file: &Path| before(&cli, "Read", json!({ "file_path": file }));
+    assert_eq!(read(&short), None);
+    // Claude knows what it needs.
+    let part = json!({ "file_path": long, "offset": 10, "limit": 20 });
+    assert_eq!(before(&cli, "Read", part), None);
+    // Claude does not wait for long, and the server may have to start first.
+    assert!(cli.run(&["outline", "long.ts"]).status.success());
+
+    let answer = read(&long).expect("an answer");
+    let answer = &answer["hookSpecificOutput"];
+    assert_eq!(answer["hookEventName"], "PreToolUse", "{answer}");
+    assert_eq!(answer["permissionDecision"], "deny", "{answer}");
+    let reason = answer["permissionDecisionReason"].as_str().expect("reason");
+    assert!(reason.contains("605 lines"), "{reason}");
+    assert!(reason.contains("  fn second (L303-L604)"), "{reason}");
+    // It wants all of it nevertheless.
+    assert_eq!(read(&long), None);
+}
+
 fn rename_changes_all_files_and_nothing_else() {
     let workspace = Workspace::new("analyzes-text");
     let lib = workspace.write("lib.ts", "export const price = 1;\r\n");
@@ -954,7 +1072,7 @@ fn rename_changes_all_files_and_nothing_else() {
     let rename = cli.run(&["rename", "lib.ts", "price", "cost"]);
     assert_eq!(rename.status.code(), Some(0), "{rename:?}");
     let text = stdout(&rename);
-    let expected = "Renamed price -> cost: 3 places in 2 files.\n  lib.ts (1)\n  main.ts (2)\n\
+    let expected = "Renamed price -> cost: 3 places in 2 files.\n  lib.ts:1\n  main.ts:1,2\n\
                     Still in comments or strings: other.ts:1\n\
                     [status: complete | no new errors in 2 files: ";
     // The error in `main.ts` was there before.
@@ -1092,6 +1210,176 @@ fn code_is_found_by_its_name_and_its_users() {
             .unwrap_or_else(|| panic!("no {name}: {text}"))
     };
     assert!(at("price") < at("total"), "{text}");
+}
+
+fn one_call_can_ask_for_several_names_and_files() {
+    let workspace = Workspace::new("analyzes-text");
+    workspace.write("shop.ts", SHOP);
+    workspace.write("main.ts", "import { price } from './shop';\nprice();\n");
+    let cli = Cli::new(&workspace);
+    let found = cli.run(&["find", "rate, price"]);
+    assert_eq!(found.status.code(), Some(0), "{found:?}");
+    assert_eq!(found.stdout, cli.run(&["find", "rate", "price"]).stdout);
+    let text = stdout(&found);
+    assert!(text.contains("L5-L7") && text.contains("L1-L3"), "{text}");
+
+    let outlines = cli.run(&["outline", "shop.ts", "gone.ts", "main.ts", "--json"]);
+    // The others are of use nevertheless.
+    assert_eq!(outlines.status.code(), Some(1), "{outlines:?}");
+    let outlines: Value = serde_json::from_slice(&outlines.stdout).expect("JSON");
+    assert_eq!(outlines[0]["path"], "shop.ts", "{outlines}");
+    assert_eq!(outlines[1]["requested"], "gone.ts", "{outlines}");
+    assert_eq!(outlines[2]["path"], "main.ts", "{outlines}");
+
+    let mut mcp = Mcp::start(&cli);
+    let mut call = |tool: &str, arguments: Value| {
+        mcp.call("1", tool, arguments);
+        let response = mcp.receive();
+        let text = response["result"]["content"][0]["text"].as_str();
+        let text = text.expect("text").to_string();
+        (text, response["result"]["isError"] == true)
+    };
+    let (context, is_error) = call(
+        "context",
+        json!({ "file": "shop.ts", "symbol": "price,rate" }),
+    );
+    assert!(!is_error, "{context}");
+    assert!(
+        context.contains("price") && context.contains("rate"),
+        "{context}"
+    );
+    let (outline, is_error) = call("outline", json!({ "file": ["shop.ts", "gone.ts"] }));
+    assert!(!is_error, "{outline}");
+    assert!(outline.contains("fn price (L1-L3)"), "{outline}");
+    assert!(
+        outline.contains("gone.ts: error: file not found"),
+        "{outline}"
+    );
+    let (outline, is_error) = call("outline", json!({ "file": "a.ts,b.ts" }));
+    assert!(is_error, "{outline}");
+
+    let (map, is_error) = call("outline", json!({ "file": "." }));
+    assert!(!is_error, "{map}");
+    assert_eq!(stdout(&cli.run(&["map"])).trim_end(), map);
+    assert!(map.contains("2 source files"), "{map}");
+    let at = |part: &str| map.find(part).unwrap_or_else(|| panic!("no {part}: {map}"));
+    assert!(at("\n  main.ts (2 lines)") < at("\n  shop.ts ("), "{map}");
+    assert!(map.contains("used by 1)\n    fn price, fn "), "{map}");
+    mcp.finish();
+}
+
+fn imports_are_only_corrected_if_that_is_clear_and_right() {
+    let workspace = Workspace::new("analyzes-text");
+    let main = workspace.write("main.ts", "import { unused } from './lib';\ntax();\n");
+    workspace.write("lib.ts", "export function tax() {}\n");
+    let cli = Cli::new(&workspace);
+    let read = || fs::read_to_string(&main).expect("read file");
+
+    let fixed = cli.run(&["check", "main.ts", "--fix"]);
+    assert_eq!(fixed.status.code(), Some(0), "{fixed:?}");
+    let text = stdout(&fixed);
+    let expected = "Changed imports of main.ts:\n  + tax from './lib'\n  - unused from './lib'\n";
+    assert!(text.starts_with(expected), "{text}");
+    assert!(text.contains("No diagnostics."), "{text}");
+    assert_eq!(read(), "import { tax } from './lib';\ntax();\n");
+    let again = stdout(&cli.run(&["check", "main.ts", "--fix"]));
+    assert!(
+        again.starts_with("No imports to add or remove.\n"),
+        "{again}"
+    );
+
+    // Several files offer it, and none of the others has made a choice yet.
+    workspace.write("other.ts", "export function tax() {}\n");
+    workspace.write("main.ts", "tax();\n");
+    let mut mcp = Mcp::start(&cli);
+    let mut fix = |path: &str| {
+        mcp.call("1", "check", json!({ "path": path, "fix": true }));
+        let response = mcp.receive();
+        let text = response["result"]["content"][0]["text"].as_str();
+        text.expect("text").to_string()
+    };
+    let text = fix("main.ts");
+    let expected = "Not added, choose one: tax from './lib' | tax from './other'\n";
+    assert!(text.contains(expected), "{text}");
+    assert_eq!(read(), "tax();\n");
+    workspace.write("user.ts", "import { tax } from './other';\ntax();\n");
+    let text = fix(".");
+    assert!(text.contains("  + tax from './other'\n"), "{text}");
+    assert_eq!(read(), "import { tax } from './other';\ntax();\n");
+
+    // Whatever leads to a new error is taken back.
+    for name in ["lib.ts", "other.ts", "user.ts"] {
+        workspace.write(name, "");
+    }
+    workspace.write("main.ts", "tax();\n");
+    workspace.write("broken.ts", "export function tax() {}\n");
+    let undone = stdout(&cli.run(&["check", "main.ts", "--fix"]));
+    let expected = "Imports not changed, because that would have led to new errors:\n";
+    assert!(undone.starts_with(expected), "{undone}");
+    assert!(undone.contains("main.ts is broken"), "{undone}");
+    assert_eq!(read(), "tax();\n");
+    let json = stdout(&cli.run(&["check", "main.ts", "--fix", "--json"]));
+    let json: Value = serde_json::from_str(&json).expect("JSON");
+    assert_eq!(json["imports"]["outcome"], "undone", "{json}");
+    mcp.finish();
+}
+
+fn the_last_changes_can_be_taken_back() {
+    let workspace = Workspace::new("analyzes-text");
+    let lib_text = "export function price() {\n  return 1;\n}\n";
+    let main_text = "import { price } from './lib';\nprice();\n";
+    let lib = workspace.write("lib.ts", lib_text);
+    let main = workspace.write("main.ts", main_text);
+    let cli = Cli::new(&workspace);
+    let read = |path: &Path| fs::read_to_string(path).expect("read file");
+    let nothing = cli.run(&["undo"]);
+    assert_eq!(nothing.status.code(), Some(1), "{nothing:?}");
+
+    assert!(cli
+        .run(&["rename", "lib.ts", "price", "cost"])
+        .status
+        .success());
+    let mut mcp = Mcp::start(&cli);
+    let mut call = |tool: &str, arguments: Value| {
+        mcp.call("1", tool, arguments);
+        let response = mcp.receive();
+        let text = response["result"]["content"][0]["text"].as_str();
+        text.expect("text").to_string()
+    };
+    let moved = call(
+        "rename",
+        json!({ "file": "lib.ts", "new_name": "in/shop.ts" }),
+    );
+    assert!(moved.ends_with("\nTo take it back: undo: true"), "{moved}");
+    assert!(!lib.exists());
+
+    let plan = stdout(&cli.run(&["undo", "--dry-run"]));
+    let expected = "Would take back: move lib.ts -> in/shop.ts\n  in/shop.ts -> lib.ts\n";
+    assert!(plan.starts_with(expected), "{plan}");
+    let undone = call("rename", json!({ "undo": true }));
+    assert!(undone.starts_with("Taken back: move lib.ts"), "{undone}");
+    assert!(undone.contains("1 earlier can be taken back"), "{undone}");
+    assert!(!workspace.root().join("in").exists());
+    assert!(read(&main).contains("cost } from './lib'"));
+
+    // Nothing is put back over what somebody has written since.
+    let mine = read(&main) + "// mine\n";
+    workspace.write("main.ts", &mine);
+    let refused = cli.run(&["undo"]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("main.ts"),
+        "{refused:?}"
+    );
+    assert_eq!(read(&main), mine);
+    assert!(read(&lib).contains("cost"));
+    workspace.write("main.ts", mine.trim_end_matches("// mine\n"));
+    assert!(cli.run(&["undo"]).status.success());
+    assert_eq!(
+        (read(&lib), read(&main)),
+        (lib_text.into(), main_text.into())
+    );
+    mcp.finish();
 }
 
 fn review_tells_what_uncommitted_changes_do() {

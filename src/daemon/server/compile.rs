@@ -13,7 +13,7 @@ use toml_edit::{DocumentMut, Item};
 use super::handlers::{summarize, MAX_CHECK_ATTEMPTS};
 use super::session::{run_blocking, ClientContext, SessionKey};
 use super::{lock, DaemonState};
-use crate::daemon::cargo::{run_check, CargoReport, CargoRun};
+use crate::daemon::cargo::{run_check, CargoReport, CargoRun, ImportFix};
 use crate::daemon::files::{read_source_text, read_text_within};
 use crate::daemon::registry::{load_repo_config, load_user_config, tool_command};
 use crate::daemon::root::{
@@ -157,6 +157,25 @@ impl DaemonState {
             summary.package = package;
             return Ok(summary);
         }
+    }
+
+    /// Returns what the compiler suggests to do about the imports of a file, or `None` if it is not
+    /// done in time.
+    pub(super) async fn compiled_import_fixes(
+        self: &Arc<Self>,
+        query: CompilerQuery,
+        client: &ClientContext,
+    ) -> Result<Option<Vec<ImportFix>>> {
+        let deadline = Instant::now() + self.config.wait_limits.cold_start(Language::Rust);
+        let uri = path_to_uri(&query.file)?;
+        let query = Arc::new(query);
+        let verified = Arc::clone(&query);
+        run_blocking(move || verified.verify()).await?;
+        let report = self.report_since(&query, client, Instant::now(), deadline);
+        Ok(report.await?.map(|report| {
+            let fixes = report.import_fixes.iter();
+            fixes.filter(|fix| fix.uri == uri).cloned().collect()
+        }))
     }
 
     /// Returns a report on the files as they were at `needed_since` or later, or `None` if there

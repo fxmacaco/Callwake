@@ -98,6 +98,15 @@ pub struct CheckScope {
     /// features, but no other package that uses it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<String>,
+    /// Source files in the directory that the configuration of the project excludes.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub files_excluded: usize,
+}
+
+// The signature is the one that `serde` expects.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 #[cfg(test)]

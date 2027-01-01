@@ -299,8 +299,11 @@ fn hung_servers_are_replaced() {
 
     let first = daemon.start("lsp/outline", outline(&file));
     let first = await_response(&daemon, first, patience);
-    let error = first.error.expect("the server is stuck").message;
-    assert!(error.contains("timed out"), "{error}");
+    // Since the check was not complete, the daemon may still doubt the server. It then replaces it
+    // soon enough to answer this request as well.
+    if let Some(error) = first.error {
+        assert!(error.message.contains("timed out"), "{error:?}");
+    }
     let second = daemon.start("lsp/outline", outline(&file));
     let second = await_response(&daemon, second, patience);
     result(second);

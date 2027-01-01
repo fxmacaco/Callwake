@@ -49,14 +49,20 @@ impl WaitLimits {
                 Language::Rust => 30,
                 Language::Go | Language::C | Language::Cpp => 20,
                 // Runs Gradle or Maven, which may download the libraries of the project first.
-                Language::Java => 45,
+                Language::Java | Language::Kotlin => 45,
+                // Restores packages, if that was not done yet.
+                Language::CSharp => 40,
                 Language::TypeScript | Language::JavaScript | Language::Python => 15,
             }))
     }
 
     pub fn for_diagnostics(&self, language: Language) -> DiagnosticsWait {
         DiagnosticsWait {
-            push: self.push,
+            push: match language {
+                // Runs `go list` first if a file is new or gone, which takes seconds.
+                Language::Go => self.push * 5,
+                _ => self.push,
+            },
             cold_start: self.cold_start(language),
         }
     }
@@ -245,7 +251,9 @@ impl LspClient {
     ) -> Result<Verdict> {
         let mut verdict = self.settle_analyzed(target, wait).await?;
         if verdict.is_complete() {
-            if let Some(problem) = self.config_problem(target.uri).await? {
+            if let Some(problem) = self.progress().import_problem() {
+                verdict = Verdict::partial(problem.to_string());
+            } else if let Some(problem) = self.config_problem(target.uri).await? {
                 verdict = Verdict::partial(format!(
                     "the project configuration is not applied as written: {problem}"
                 ));
@@ -293,6 +301,9 @@ impl LspClient {
         match self.progress().signal() {
             ReadinessSignal::ServiceReady => return self.settle_java(target.uri, deadline).await,
             ReadinessSignal::EveryVersion => return self.settle_clangd(target, deadline).await,
+            ReadinessSignal::WorkspaceImport if !self.settle_kotlin(deadline).await? => {
+                return Ok(still_loading())
+            }
             _ => {}
         }
 
@@ -324,7 +335,9 @@ impl LspClient {
 
             let progress = self.progress();
             let loading = progress.is_loading(QueryScope::File);
-            let indexing = loading || progress.has_running_work();
+            // `kotlin-lsp` was already waited for, and is busy for a moment after each time.
+            let is_waited_for = progress.signal() == ReadinessSignal::WorkspaceImport;
+            let indexing = loading || (!is_waited_for && progress.has_running_work());
             // A pull answered while indexing is outdated once indexing has finished.
             if !indexing
                 && progress.settle_count() != settle_count
@@ -356,6 +369,8 @@ impl LspClient {
                     ReadinessSignal::ServerStatus
                     | ReadinessSignal::OnDemand
                     | ReadinessSignal::ServiceReady
+                    | ReadinessSignal::ProjectsLoaded
+                    | ReadinessSignal::WorkspaceImport
                     | ReadinessSignal::EveryVersion
                     | ReadinessSignal::ProgressOnly => false,
                 };

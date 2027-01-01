@@ -14,6 +14,7 @@ use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::{sleep, timeout, timeout_at};
 
+use crate::daemon::files::read_source_text;
 use crate::daemon::files::read_text_within;
 use crate::daemon::logger::FileLogger;
 use crate::daemon::registry::ResolvedServer;
@@ -25,12 +26,14 @@ use crate::ipc::processes::ProcessTree;
 use crate::lsp::diagnostics::{DiagnosticItem, DiagnosticsStore};
 use crate::lsp::encoding::Position;
 use crate::lsp::readiness::{
-    ProgressTracker, ReadinessSignal, ServerReadiness, SERVER_STATUS_CAPABILITY,
-    SERVER_STATUS_METHOD,
+    ProgressTracker, ReadinessSignal, ServerReadiness, PROJECTS_LOADED_METHOD,
+    SERVER_STATUS_CAPABILITY, SERVER_STATUS_METHOD, WORKSPACE_IMPORT_METHOD,
 };
-use crate::lsp::untrusted::{initialization_options, python_problem, typescript_problem};
+use crate::lsp::untrusted::{
+    check_trust, initialization_options, python_problem, typescript_problem,
+};
 use crate::lsp::uri::{normalize_uri, path_str_to_uri, uri_to_path};
-use crate::lsp::{clangd, java};
+use crate::lsp::{clangd, csharp, java, kotlin};
 
 /// Hard frame size cap (64 MB) for incoming and outgoing LSP JSON-RPC messages.
 pub const MAX_LSP_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -80,6 +83,13 @@ const HANG_PATIENCE: Duration = Duration::from_secs(5);
 
 /// How often to look for a sign of life from a server that may be hung.
 const SILENCE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Time in which the last words of a server that has ended are read.
+const COMPLAINT_DELAY: Duration = Duration::from_millis(500);
+
+/// Lines and characters to repeat of what a server says that cannot start.
+const MAX_COMPLAINTS: usize = 3;
+const MAX_COMPLAINT_CHARS: usize = 300;
 
 /// Command of the TypeScript servers that passes a request on to `tsserver`.
 const TSSERVER_REQUEST_COMMAND: &str = "typescript.tsserverRequest";
@@ -190,6 +200,7 @@ pub fn default_initialization_options(language: Language) -> Value {
             ]
         }),
         Language::Java => java::initialization_options(),
+        Language::Kotlin | Language::CSharp => json!({}),
         // See `lsp::clangd` for the options that depend on the installed compilers.
         Language::C | Language::Cpp => json!({}),
     }
@@ -219,7 +230,7 @@ pub fn workspace_settings(language: Language, options: Value) -> Value {
             settings
         }
         Language::Java => options["settings"].clone(),
-        Language::C | Language::Cpp => options,
+        Language::Kotlin | Language::CSharp | Language::C | Language::Cpp => options,
     }
 }
 
@@ -422,6 +433,11 @@ impl ServerCapabilities {
     }
 }
 
+/// Returns the path of a document as `tsserver` spells it.
+fn tsserver_path(uri: &str) -> Result<String> {
+    Ok(uri_to_path(uri)?.to_string_lossy().replace('\\', "/"))
+}
+
 fn is_provided(capability: &Value) -> bool {
     !matches!(capability, Value::Null | Value::Bool(false))
 }
@@ -462,6 +478,19 @@ type Reply = oneshot::Receiver<Result<Value>>;
 
 /// Connection state shared between the client handle and its background tasks.
 struct Connection {
+    /// The last change that `kotlin-lsp` has asked for, which is only ever looked at.
+    offered_edit: Mutex<Option<Value>>,
+    /// See [`LspClient::told_at`].
+    told_at: Mutex<Option<Instant>>,
+    /// Number of times that a server with a queue was told about changes, see
+    /// [`java::change_mark`].
+    marks_sent: AtomicU64,
+    /// The latest of them that it has reached.
+    mark_reached: watch::Sender<u64>,
+    /// What `clangd` does, for each open file.
+    clangd_files: Mutex<HashMap<String, clangd::FileWork>>,
+    /// The first lines that the server wrote to its error output.
+    complaints: Mutex<Vec<String>>,
     /// Why the server is gone, once it is.
     exit: watch::Sender<Option<ServerExit>>,
     /// Makes [`supervise`] end the processes at once.
@@ -599,6 +628,27 @@ impl Connection {
         ))
     }
 
+    /// Remembers a line that the server wrote to its error output, if it is one of the first.
+    fn note_complaint(&self, line: &str) {
+        if let Ok(mut complaints) = self.complaints.lock() {
+            // Every `jdtls` begins with such lines.
+            if complaints.len() < MAX_COMPLAINTS && !line.starts_with("WARNING:") {
+                complaints.push(line.to_string());
+            }
+        }
+    }
+
+    /// Returns what the server had to complain about when it started.
+    fn complaints(&self) -> String {
+        let lines = self.complaints.lock().map(|lines| lines.join(" "));
+        let mut text = lines.unwrap_or_default();
+        if let Some((end, _)) = text.char_indices().nth(MAX_COMPLAINT_CHARS) {
+            text.truncate(end);
+            text.push_str("...");
+        }
+        text
+    }
+
     fn signal_activity(&self) {
         self.activity.send_modify(|n| *n = n.wrapping_add(1));
     }
@@ -664,6 +714,10 @@ impl Connection {
     fn is_dead(&self) -> bool {
         self.exit.borrow().is_some()
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn request_message(id: u64, method: &str, params: Value) -> Value {
@@ -793,6 +847,16 @@ async fn supervise(
 fn launch_command(server: &ResolvedServer, root: &Path) -> Result<(PathBuf, Vec<String>)> {
     match server.known_preset_id() {
         Some("jdtls") => java::launch_command(server, root),
+        Some("roslyn-language-server" | "csharp-ls") => {
+            check_trust(server)?;
+            Ok(server.launch_command())
+        }
+        Some("kotlin-lsp") => {
+            check_trust(server)?;
+            let (program, mut args) = server.launch_command();
+            args.extend(kotlin::extra_args(root, &args)?);
+            Ok((program, args))
+        }
         Some("clangd") => {
             let (program, mut args) = server.launch_command();
             args.extend(clangd::extra_args(server));
@@ -849,13 +913,20 @@ impl LspClient {
         hang_limit: Duration,
         logger: FileLogger,
     ) -> Result<Self> {
-        let (options, (program, args), withheld) = {
+        let (options, (program, args), dotnet_root, withheld) = {
             let server = server.clone();
             let root = workspace_root.to_path_buf();
             tokio::task::spawn_blocking(move || {
                 Ok::<_, CallwakeError>((
-                    initialization_options(&server, language)?,
+                    match server.known_preset_id() {
+                        Some("kotlin-lsp") => kotlin::initialization_options(&root)?,
+                        _ => initialization_options(&server, language)?,
+                    },
                     launch_command(&server, &root)?,
+                    match language {
+                        Language::CSharp => csharp::missing_root(&server),
+                        _ => None,
+                    },
                     server.withheld(),
                 ))
             })
@@ -867,6 +938,9 @@ impl LspClient {
         cmd.env_clear().envs(server.environment.iter().cloned());
         if let Some(path) = &server.path_env {
             cmd.env("PATH", path);
+        }
+        if let Some(root) = dotnet_root {
+            cmd.env(csharp::ROOT_ENV, root);
         }
         cmd.args(&args)
             .current_dir(workspace_root)
@@ -894,6 +968,12 @@ impl LspClient {
 
         let (outbox, queue) = mpsc::unbounded_channel();
         let connection = Arc::new(Connection {
+            offered_edit: Mutex::default(),
+            told_at: Mutex::default(),
+            marks_sent: AtomicU64::new(0),
+            mark_reached: watch::Sender::new(0),
+            clangd_files: Mutex::default(),
+            complaints: Mutex::default(),
             exit: watch::Sender::new(None),
             kill: Notify::new(),
             outbox,
@@ -924,15 +1004,27 @@ impl LspClient {
         ));
 
         // Pre-register server-to-client request handlers BEFORE sending `initialize`.
-        let server_handlers = build_server_handlers(
+        let mut server_handlers = build_server_handlers(
             workspace_settings(language, options.clone()),
             workspace_folders(workspace_root)?,
         );
+        if server.known_preset_id() == Some("kotlin-lsp") {
+            let offers = Arc::clone(&connection);
+            let refuse = Arc::clone(&server_handlers["workspace/applyEdit"]);
+            let keep: ServerRequestHandler = Arc::new(move |params| {
+                if let Some(slot) = offers.offered_edit.lock().ok().as_deref_mut() {
+                    *slot = Some(params["edit"].clone());
+                }
+                refuse(params)
+            });
+            server_handlers.insert("workspace/applyEdit".to_string(), keep);
+        }
 
         // Dedicated async stderr drain task -> writes exclusively to FileLogger (never stdout).
         let stderr_logger = logger.clone();
         let preset_tag = server.preset_id.clone();
-        tokio::spawn(async move {
+        let complaints = Arc::clone(&connection);
+        let errors_read = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             let mut line = String::new();
             loop {
@@ -943,6 +1035,7 @@ impl LspClient {
                         let msg = line.trim();
                         if !msg.is_empty() {
                             stderr_logger.info(&format!("lsp:{preset_tag}:stderr"), msg);
+                            complaints.note_complaint(msg);
                         }
                     }
                 }
@@ -1003,28 +1096,38 @@ impl LspClient {
             is_c_project: OnceLock::new(),
         };
 
-        let init_result =
-            client
-                .initialize(workspace_root, options)
-                .await
-                .map_err(|err| match err {
-                    // A server that cannot even start is a hard failure, not a session to retry.
-                    CallwakeError::ServerExited(reason) => CallwakeError::Protocol(format!(
-                        "language server '{}' exited during initialization: {reason}",
-                        server.executable.display()
-                    )),
-                    other => other,
-                })?;
+        let init_result = match client.initialize(workspace_root, options).await {
+            // A server that cannot even start is a hard failure, not a session to retry.
+            Err(CallwakeError::ServerExited(reason)) => {
+                // Usually, it has said why.
+                let _ = timeout(COMPLAINT_DELAY, errors_read).await;
+                let complaints = client.connection.complaints();
+                let reason = if complaints.is_empty() {
+                    reason.to_string()
+                } else {
+                    complaints
+                };
+                return Err(CallwakeError::Protocol(format!(
+                    "language server '{}' exited during initialization: {reason}",
+                    server.executable.display()
+                )));
+            }
+            result => result?,
+        };
         client.capabilities = ServerCapabilities::from_initialize_result(&init_result);
         if client.progress().signal() == ReadinessSignal::OnDemand {
             let version = init_result["serverInfo"]["version"].as_str();
             client.typescript_version = OnceLock::from(version.map(str::to_string));
         }
+        if client.progress().signal() == ReadinessSignal::ProjectsLoaded {
+            // It only announces this to clients that take registrations for it later.
+            client.capabilities.diagnostic_provider = true;
+        }
         client.initialized_at = Instant::now();
         Ok(client)
     }
 
-    pub(super) fn diagnostics_root(&self) -> &Path {
+    pub(crate) fn diagnostics_root(&self) -> &Path {
         &self.diagnostics_root
     }
 
@@ -1046,6 +1149,23 @@ impl LspClient {
 
     pub fn language(&self) -> Language {
         self.language
+    }
+
+    /// Returns what `clangd` does, for each open file.
+    pub(crate) fn clangd_files(&self) -> MutexGuard<'_, HashMap<String, clangd::FileWork>> {
+        lock(&self.connection.clangd_files)
+    }
+
+    /// Returns when the server was last told about changed files.
+    pub(crate) fn told_at(&self) -> Option<Instant> {
+        self.connection.told_at.lock().ok().and_then(|at| *at)
+    }
+
+    /// Counts the project as loading until the server says that it was loaded again after now.
+    pub fn expect_project_reload(&self) {
+        if let Ok(mut tracker) = self.connection.progress.lock() {
+            tracker.expect_reload();
+        }
     }
 
     /// Returns a snapshot of what the server reported about its background work.
@@ -1200,6 +1320,14 @@ impl LspClient {
                     },
                     "references": {},
                     "rename": {},
+                    // Without it, some servers only answer with commands.
+                    "codeAction": {
+                        "codeActionLiteralSupport": {
+                            "codeActionKind": {
+                                "valueSet": ["quickfix", "source", "source.organizeImports"]
+                            }
+                        }
+                    },
                     "documentSymbol": {
                         "hierarchicalDocumentSymbolSupport": true
                     }
@@ -1210,9 +1338,12 @@ impl LspClient {
             }
         });
 
-        let init_result = self
-            .send_request_once("initialize", params, DEFAULT_REQUEST_TIMEOUT)
-            .await?;
+        // This one reads what it has stored about the project first.
+        let limit = match self.language {
+            Language::Kotlin => 3 * DEFAULT_REQUEST_TIMEOUT,
+            _ => DEFAULT_REQUEST_TIMEOUT,
+        };
+        let init_result = self.send_request_once("initialize", params, limit).await?;
         self.notify("initialized", json!({})).await?;
 
         let capabilities = ServerCapabilities::from_initialize_result(&init_result);
@@ -1327,6 +1458,7 @@ impl LspClient {
         version: i32,
         text: &str,
     ) -> Result<()> {
+        self.note_clangd_version(uri, true);
         self.notify(
             "textDocument/didOpen",
             json!({
@@ -1373,6 +1505,7 @@ impl LspClient {
             // Without it, `clangd` stays silent if no header has changed.
             params["forceRebuild"] = json!(true);
         }
+        self.note_clangd_version(uri, false);
         self.notify("textDocument/didChange", params).await
     }
 
@@ -1392,6 +1525,7 @@ impl LspClient {
     }
 
     pub async fn did_close(&self, uri: &str) -> Result<()> {
+        self.clangd_files().remove(uri);
         self.notify(
             "textDocument/didClose",
             json!({ "textDocument": { "uri": uri } }),
@@ -1406,20 +1540,42 @@ impl LspClient {
         if changes.is_empty() {
             return Ok(());
         }
-        let entries: Vec<Value> = changes
+        let entry = |uri: &str, kind: FileChangeType| json!({ "uri": uri, "type": kind as u8 });
+        let mut entries: Vec<Value> = changes
             .iter()
-            .map(|(uri, kind)| {
-                json!({
-                    "uri": uri,
-                    "type": *kind as u8
-                })
-            })
+            .map(|(uri, kind)| entry(uri, *kind))
             .collect();
+        if self.progress().signal() == ReadinessSignal::ServiceReady {
+            let number = self.connection.marks_sent.fetch_add(1, Ordering::SeqCst) + 1;
+            let mark = java::change_mark(&self.diagnostics_root, number)?;
+            entries.push(entry(&mark, FileChangeType::Deleted));
+        }
+        if let Ok(mut at) = self.connection.told_at.lock() {
+            *at = Some(Instant::now());
+        }
         self.notify(
             "workspace/didChangeWatchedFiles",
             json!({ "changes": entries }),
         )
         .await
+    }
+
+    /// Waits until a server with a queue has taken in all changes that it was told about. Returns
+    /// false if that takes until `deadline`.
+    pub(crate) async fn await_marked_changes(&self, deadline: Instant) -> Result<bool> {
+        let latest = self.connection.marks_sent.load(Ordering::SeqCst);
+        let mut reached = self.connection.mark_reached.subscribe();
+        let mut exit = self.connection.exit.subscribe();
+        let left = deadline.saturating_duration_since(Instant::now());
+        tokio::select! {
+            reached = timeout(left, reached.wait_for(|number| *number >= latest)) => {
+                Ok(reached.is_ok())
+            }
+            _ = exit.wait_for(Option::is_some) => {
+                self.connection.ensure_alive()?;
+                Ok(false)
+            }
+        }
     }
 
     /// Sends an LSP 3.17 pull diagnostic request (`textDocument/diagnostic`) and records
@@ -1553,9 +1709,13 @@ impl LspClient {
                 let used = self.used_typescript().await?;
                 Box::new(move || typescript_problem(&trust.typescript()?, used.as_deref()))
             }
-            Language::Rust | Language::Go | Language::Java | Language::C | Language::Cpp => {
-                return Ok(None)
-            }
+            Language::Rust
+            | Language::Go
+            | Language::Java
+            | Language::Kotlin
+            | Language::CSharp
+            | Language::C
+            | Language::Cpp => return Ok(None),
         };
         // Looks at the file system every time, because packages may be installed at any time.
         Ok(tokio::task::spawn_blocking(find)
@@ -1798,22 +1958,162 @@ impl LspClient {
         .await
     }
 
-    /// Like [`Self::will_rename_file`] for `tsserver`, whose answer is turned into a `WorkspaceEdit`.
+    /// Asks how to add missing imports to a file or to remove unused ones. Changes nothing. Returns
+    /// a list of choices, each of which is a list of alternative `WorkspaceEdit`s.
+    ///
+    /// Some servers correct all imports at once, and those of the others go by the `diagnostics`.
+    pub async fn import_fixes(
+        &self,
+        uri: &str,
+        is_missing: bool,
+        diagnostics: &[Value],
+    ) -> Result<Value> {
+        if self.capabilities.tsserver_requests {
+            let scope = json!({ "type": "file", "args": { "file": tsserver_path(uri)? } });
+            let edit = if is_missing {
+                let arguments = json!({ "scope": scope, "fixId": "fixMissingImport" });
+                let command = "getCombinedCodeFix";
+                self.tsserver_edits(command, arguments, "/body/changes")
+                    .await?
+            } else {
+                let arguments = json!({ "scope": scope, "mode": "RemoveUnused" });
+                self.tsserver_edits("organizeImports", arguments, "/body")
+                    .await?
+            };
+            return Ok(json!([[edit]]));
+        }
+        if self.language == Language::Kotlin && !is_missing {
+            let edit = self.kotlin_organized_imports(uri).await?;
+            return Ok(json!([edit.into_iter().collect::<Vec<_>>()]));
+        }
+        let kind = match (self.language.session_language(), is_missing) {
+            // Does both at once.
+            (Language::Go, true) | (Language::Java | Language::CSharp, false) => {
+                "source.organizeImports"
+            }
+            (Language::Go, false) => return Ok(json!([])),
+            (Language::TypeScript, false) => "source.removeUnusedImports",
+            _ => "quickfix",
+        };
+        if kind != "quickfix" {
+            let whole = json!({
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": 0, "character": 0 }
+            });
+            let edits = self.code_actions(uri, &whole, diagnostics, kind).await?;
+            return Ok(Value::Array(vec![edits]));
+        }
+        let reported = match self.language {
+            Language::Kotlin => self.kotlin_diagnostics(uri, diagnostics).await?,
+            _ => diagnostics.to_vec(),
+        };
+        let mut choices = Vec::new();
+        for diagnostic in &reported {
+            let mut diagnostic = diagnostic.clone();
+            if self.language.session_language() == Language::Java {
+                let message = diagnostic["message"].as_str().unwrap_or_default();
+                diagnostic["code"] = json!(java::unknown_name_code(message));
+            }
+            let about = std::slice::from_ref(&diagnostic);
+            let range = &diagnostic["range"];
+            choices.push(self.code_actions(uri, range, about, kind).await?);
+        }
+        Ok(Value::Array(choices))
+    }
+
+    /// Returns the `WorkspaceEdit`s of the code actions of a `kind`. Those that only consist of a
+    /// command are left out, because a server could do anything then.
+    async fn code_actions(
+        &self,
+        uri: &str,
+        range: &Value,
+        diagnostics: &[Value],
+        kind: &str,
+    ) -> Result<Value> {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "range": range,
+            "context": { "diagnostics": diagnostics, "only": [kind] }
+        });
+        let method = "textDocument/codeAction";
+        let actions = self
+            .request_within(method, params, REFERENCES_TIMEOUT)
+            .await?;
+        let mut edits = Vec::new();
+        for action in actions.as_array().into_iter().flatten() {
+            if action["edit"].is_object() {
+                edits.push(action["edit"].clone());
+            } else if action["command"]["command"] == "java.apply.workspaceEdit" {
+                // Meant for the client, which is told what to change.
+                edits.push(action["command"]["arguments"][0].clone());
+            } else if self.language == Language::Kotlin {
+                let path = uri_to_path(uri)?;
+                let text = tokio::task::spawn_blocking(move || read_source_text(&path));
+                let text = text.await.map_err(DaemonError::BackgroundTask)??;
+                edits.extend(kotlin::offered_edit(&action["command"], uri, &text));
+            } else if !action["data"].is_null() && action["kind"].is_string() {
+                let resolved = self.request("codeAction/resolve", action.clone()).await?;
+                if resolved["edit"].is_object() {
+                    edits.push(resolved["edit"].clone());
+                }
+            }
+        }
+        Ok(Value::Array(edits))
+    }
+
+    /// Returns the `diagnostics` the way that `kotlin-lsp` reports them: it finds what to do about one
+    /// by the data that comes with it.
+    async fn kotlin_diagnostics(&self, uri: &str, diagnostics: &[Value]) -> Result<Vec<Value>> {
+        let params = json!({ "textDocument": { "uri": uri } });
+        let report = self.request("textDocument/diagnostic", params).await?;
+        let is_same = |a: &Value, b: &Value| a["range"] == b["range"] && a["code"] == b["code"];
+        let items = report["items"].as_array().into_iter().flatten();
+        let items = items.filter(|item| diagnostics.iter().any(|known| is_same(item, known)));
+        Ok(items.cloned().collect())
+    }
+
+    /// Returns the change of the imports of a file that `kotlin-lsp` asks for when it is told to
+    /// organize them.
+    async fn kotlin_organized_imports(&self, uri: &str) -> Result<Option<Value>> {
+        let take = || {
+            let slot = self.connection.offered_edit.lock();
+            slot.ok().and_then(|mut slot| slot.take())
+        };
+        take();
+        let params = json!({ "command": kotlin::ORGANIZE_COMMAND, "arguments": [uri] });
+        let method = "workspace/executeCommand";
+        match self
+            .request_within(method, params, REFERENCES_TIMEOUT)
+            .await
+        {
+            // Complains that nothing was changed.
+            Ok(_) | Err(CallwakeError::LspRpc { .. }) => Ok(take()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Like [`Self::will_rename_file`] for `tsserver`.
     async fn tsserver_file_edits(&self, uri: &str, new_uri: &str) -> Result<Value> {
-        let path =
-            |uri: &str| uri_to_path(uri).map(|path| path.to_string_lossy().replace('\\', "/"));
-        let arguments = json!({ "oldFilePath": path(uri)?, "newFilePath": path(new_uri)? });
+        let (old, new) = (tsserver_path(uri)?, tsserver_path(new_uri)?);
+        let arguments = json!({ "oldFilePath": old, "newFilePath": new });
+        self.tsserver_edits("getEditsForFileRename", arguments, "/body")
+            .await
+    }
+
+    /// Sends a request to `tsserver`, and turns what is `at` a place in the answer into a
+    /// `WorkspaceEdit`.
+    async fn tsserver_edits(&self, command: &str, arguments: Value, at: &str) -> Result<Value> {
         let reply = self
             .request_within(
                 "workspace/executeCommand",
                 json!({
                     "command": TSSERVER_REQUEST_COMMAND,
-                    "arguments": ["getEditsForFileRename", arguments]
+                    "arguments": [command, arguments]
                 }),
                 REFERENCES_TIMEOUT,
             )
             .await?;
-        let files = reply["body"].as_array().ok_or_else(|| {
+        let files = reply.pointer(at).and_then(Value::as_array).ok_or_else(|| {
             CallwakeError::Protocol("tsserver did not tell what has to change".to_string())
         })?;
         // It counts lines and columns from 1.
@@ -1971,6 +2271,11 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
             let Some(raw_uri) = params.get("uri").and_then(Value::as_str) else {
                 return;
             };
+            if let Some(number) = java::marked_change(raw_uri) {
+                let latest = &connection.mark_reached;
+                latest.send_modify(|reached| *reached = number.max(*reached));
+                return;
+            }
             let canonical_uri = normalize_uri(raw_uri).unwrap_or_else(|_| raw_uri.to_string());
             let version = params.get("version").and_then(Value::as_i64);
             let items = params
@@ -2004,18 +2309,29 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
         }
         clangd::FILE_STATUS_METHOD => {
             let uri = params["uri"].as_str().unwrap_or_default();
-            if params["state"] == "idle" {
-                let uri = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
-                if let Ok(mut store) = connection.diagnostics.lock() {
-                    let latest = store.push_revision(&uri);
-                    store.mark_push_final(&uri, latest);
-                }
-                connection.signal_activity();
+            let uri = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
+            let mut files = lock(&connection.clangd_files);
+            if let Some(work) = files.get_mut(&uri) {
+                work.on_status(params["state"].as_str().unwrap_or_default());
             }
+            drop(files);
+            connection.signal_activity();
         }
         java::STATUS_METHOD => {
             if let Ok(mut tracker) = connection.progress.lock() {
                 tracker.on_language_status(params);
+            }
+            connection.signal_activity();
+        }
+        PROJECTS_LOADED_METHOD => {
+            if let Ok(mut tracker) = connection.progress.lock() {
+                tracker.on_projects_loaded();
+            }
+            connection.signal_activity();
+        }
+        WORKSPACE_IMPORT_METHOD => {
+            if let Ok(mut tracker) = connection.progress.lock() {
+                tracker.on_workspace_import(params);
             }
             connection.signal_activity();
         }

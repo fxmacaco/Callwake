@@ -41,6 +41,8 @@ struct Literal {
     hashes: usize,
     multiline: bool,
     escapes: bool,
+    /// Two quotes stand for one in the text.
+    doubles: bool,
     interpolation: Interpolation,
 }
 
@@ -61,6 +63,7 @@ impl Literal {
             hashes: 0,
             multiline: false,
             escapes: true,
+            doubles: false,
             interpolation: Interpolation::None,
         }
     }
@@ -83,6 +86,9 @@ impl Literal {
                     // An escaped line break continues the literal.
                     i += if rest[1..].starts_with(b"\r\n") { 3 } else { 2 };
                     continue;
+                }
+                quote if self.doubles && rest.starts_with(&[quote; 2]) && quote == self.quote => {
+                    i += 1;
                 }
                 _ if self.closes_at(rest) => return TextEnd::Closed(i),
                 b'$' if self.interpolation == Interpolation::Dollar => {
@@ -245,7 +251,9 @@ fn comment_end(src: &[u8], at: usize, language: Language) -> Option<usize> {
             if depth == 0 {
                 return Some(i);
             }
-        } else if language == Language::Rust && src[i..].starts_with(b"/*") {
+        } else if matches!(language, Language::Rust | Language::Kotlin)
+            && src[i..].starts_with(b"/*")
+        {
             depth += 1;
             i += 2;
         } else {
@@ -303,6 +311,34 @@ fn open_literal(src: &[u8], at: usize, language: Language) -> (Literal, usize) {
                 literal.repeat = 3;
                 literal.multiline = true;
             }
+        }
+        Language::Kotlin => {
+            literal.interpolation = Interpolation::Dollar;
+            if src[at..].starts_with(b"\"\"\"") {
+                literal.repeat = 3;
+                literal.multiline = true;
+                literal.escapes = false;
+            }
+        }
+        Language::CSharp => {
+            let marks = src[..at].iter().rev();
+            let marks = marks.take_while(|b| matches!(b, b'$' | b'@')).count();
+            let prefix = &src[at - marks..at];
+            // With more of them, code is in as many braces, which is rare.
+            if prefix.iter().filter(|&&b| b == b'$').count() == 1 {
+                literal.interpolation = Interpolation::Braces;
+            }
+            let quotes = src[at..].iter().take_while(|&&b| b == b'"').count();
+            if quotes >= 3 {
+                literal.repeat = quotes;
+                literal.multiline = true;
+                literal.escapes = false;
+            } else if prefix.contains(&b'@') {
+                literal.multiline = true;
+                literal.escapes = false;
+                literal.doubles = true;
+            }
+            return (literal, marks);
         }
         // Raw strings of C++ are rare, and end at their first quote here.
         Language::C | Language::Cpp => {}
@@ -374,6 +410,29 @@ mod tests {
             .filter(|word| !word.is_empty())
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    #[test]
+    fn strings_of_csharp_and_kotlin() {
+        for (content, expected) in [
+            (r#"a = "b \" c"; d // e"#, "a d"),
+            (r#"a = @"b \"; d"#, "a d"),
+            (r#"a = @"b ""c"" d"; e"#, "a e"),
+            (r#"a = $"b {c + 1} {{d}}"; e"#, "a c 1 e"),
+            (r#"a = $@"b \{c}"; e"#, "a c e"),
+            ("a = \"\"\"\n b \"c\" d\n \"\"\"; e", "a e"),
+            ("a = $\"\"\"b \"c\" {d}\"\"\"; e", "a d e"),
+            ("a = \"\"; b = 'c'; d", "a b d"),
+        ] {
+            assert_eq!(words(content, Language::CSharp), expected, "{content}");
+        }
+        for (content, expected) in [
+            (r#"a = "b ${c.d} \" e"; f"#, "a c d f"),
+            ("a = \"\"\"b \"c\" \\ ${d}\n e\"\"\"; f", "a d f"),
+            ("a /* b /* c */ d */ e 'f'", "a e"),
+        ] {
+            assert_eq!(words(content, Language::Kotlin), expected, "{content}");
+        }
     }
 
     #[test]

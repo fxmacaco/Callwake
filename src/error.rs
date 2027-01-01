@@ -32,6 +32,10 @@ pub enum CallwakeError {
     #[error("frame size {size} bytes exceeds maximum limit of {limit} bytes")]
     FrameTooLarge { size: usize, limit: usize },
 
+    /// A change of the code that is not possible or not safe.
+    #[error("nothing was changed: {0}")]
+    Refused(String),
+
     #[error("protocol error: {0}")]
     Protocol(String),
 

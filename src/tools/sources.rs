@@ -146,7 +146,6 @@ fn is_other_file(path: &Path) -> bool {
         "cfg",
         "clj",
         "cmake",
-        "cs",
         "gradle",
         "graphql",
         "groovy",
@@ -158,7 +157,6 @@ fn is_other_file(path: &Path) -> bool {
         "json",
         "json5",
         "jsonc",
-        "kt",
         "kts",
         "md",
         "mdx",
@@ -210,6 +208,27 @@ pub fn source_files_written_since(
     );
     files.sort();
     files
+}
+
+/// Returns the source file below `dir` that was written last, for each language that has a server of
+/// its own. The latest comes first. None is read.
+pub(crate) fn latest_source_files(dir: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<(Language, SystemTime, PathBuf)> = Vec::new();
+    let mut entries = SourceFiles::default();
+    walk(dir, dir, MAX_ENTRIES, &mut entries, |entry, path| {
+        let written = entry.metadata().and_then(|metadata| metadata.modified());
+        let (Ok(language), Ok(written)) = (Language::from_path(&path), written) else {
+            return;
+        };
+        let language = language.session_language();
+        match found.iter_mut().find(|(known, ..)| *known == language) {
+            Some(latest) if latest.1 >= written => {}
+            Some(latest) => *latest = (language, written, path),
+            None => found.push((language, written, path)),
+        }
+    });
+    found.sort_by_key(|(_, written, _)| std::cmp::Reverse(*written));
+    found.into_iter().map(|(.., path)| path).collect()
 }
 
 /// Returns the languages of the source files below `dir`, with their number and one of the files.
@@ -408,8 +427,16 @@ fn dir_kind(path: &Path) -> DirKind {
     match path.file_name().and_then(|name| name.to_str()) {
         Some(name) if IGNORED.contains(&name) => DirKind::Ignored,
         Some("dist" | "build") => DirKind::Output,
+        // Builds of C# write there. Elsewhere, it is an ordinary name.
+        Some("obj") if has_csharp_project(path) => DirKind::Ignored,
         _ => DirKind::Source,
     }
+}
+
+fn has_csharp_project(obj: &Path) -> bool {
+    let siblings = obj.parent().and_then(|dir| fs::read_dir(dir).ok());
+    let mut siblings = siblings.into_iter().flatten().flatten();
+    siblings.any(|entry| Path::new(&entry.file_name()).extension() == Some("csproj".as_ref()))
 }
 
 fn is_source_file(path: &Path, in_output: bool) -> bool {

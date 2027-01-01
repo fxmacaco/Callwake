@@ -126,6 +126,11 @@ const TOOLCHAIN_NAMES: &[&str] = &[
     "GRADLE_USER_HOME",
     "MAVEN_HOME",
     "M2_HOME",
+    // .NET, without DOTNET_STARTUP_HOOKS and others that can load code
+    "DOTNET_ROOT",
+    "DOTNET_CLI_HOME",
+    "DOTNET_CLI_TELEMETRY_OPTOUT",
+    "NUGET_PACKAGES",
     // Node.js, without NODE_OPTIONS, which can load code
     "NODE_PATH",
     "NODE_EXTRA_CA_CERTS",
@@ -223,6 +228,7 @@ const SECRET_PARTS: &[&str] = &[
 /// anything else, and depends on the current directory.
 const CODE_PATHS: &[&str] = &[
     "JAVA_HOME",
+    "DOTNET_ROOT",
     "VIRTUAL_ENV",
     "CONDA_PREFIX",
     "PYTHONHOME",

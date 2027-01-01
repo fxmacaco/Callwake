@@ -15,15 +15,15 @@ use crate::daemon::files::{read_file, read_source_text, MAX_FILE_BYTES};
 use crate::daemon::root::Language;
 use crate::error::Result;
 use crate::lsp::diagnostics::DiagnosticItem;
+use crate::lsp::encoding::Position;
 use crate::lsp::masking::mask_non_code;
 use crate::lsp::verdict::CheckStatus;
 use crate::tools::check::describe_files;
 use crate::tools::dependents::project_dir;
 use crate::tools::edits::{
-    apply_edits, describe_check, describe_list, push_obstacles, refused, Edits, FileChange, Judge,
-    Proposal, TextEdit,
+    apply_edits, describe_check, describe_lines, describe_list, push_obstacles, refused, Edits,
+    FileChange, Judge, Proposal, TextEdit,
 };
-use crate::tools::impact::FileReferenceCount;
 use crate::tools::sources::read_source_files;
 use crate::tools::{
     confine_symbol_query, format_path_display, is_indexing, resolved_symbol, ToolBackend,
@@ -40,14 +40,23 @@ pub enum RenameOutcome {
     Planned,
 }
 
+/// A file in which `rename` changes something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenamedFile {
+    pub path: String,
+    /// Number of changed places.
+    pub count: usize,
+    /// The lines that these places are in.
+    pub lines: Vec<u32>,
+}
+
 /// Result of `rename`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenameSummary {
     pub symbol: String,
     pub new_name: String,
     pub outcome: RenameOutcome,
-    /// Number of changed places in each file.
-    pub files: Vec<FileReferenceCount>,
+    pub files: Vec<RenamedFile>,
     /// Files and directories that are named after the symbol, with their new name.
     pub moved: Vec<(String, String)>,
     /// Errors that were not there before.
@@ -107,9 +116,10 @@ pub async fn execute_rename(
         files: plan
             .files
             .iter()
-            .map(|file| FileReferenceCount {
+            .map(|file| RenamedFile {
                 path: display(&file.path),
                 count: file.places,
+                lines: changed_lines(&file.old, &file.new),
             })
             .collect(),
         moved: plan
@@ -131,6 +141,7 @@ pub async fn execute_rename(
         let judge = Judge {
             backend,
             workspace_root: &workspace_root,
+            label: format!("rename {symbol} -> {new_name}"),
             normalize: &|message| replace_word(message, &symbol, new_name),
             tolerates: |_| false,
         };
@@ -176,6 +187,41 @@ pub(crate) fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '$')
 }
 
+/// Counts the names that `edits` change. Some servers combine what is close to each other into one
+/// edit, and others only change the letters that differ.
+fn count_places(text: &str, edits: &[TextEdit], new_name: &str) -> usize {
+    let mut edits: Vec<&TextEdit> = edits.iter().collect();
+    edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
+    let lines: Vec<&str> = text.lines().collect();
+    let mut changed: Vec<String> = Vec::new();
+    let mut last = None;
+    for edit in edits {
+        let (start, end) = (edit.range.start, edit.range.end);
+        // What stays between two edits of the same name.
+        let between = last
+            .and_then(|last: Position| {
+                if last.line != start.line {
+                    return None;
+                }
+                let units = lines.get(start.line as usize)?.encode_utf16();
+                let length = start.character.checked_sub(last.character)?;
+                let units = units.skip(last.character as usize).take(length as usize);
+                String::from_utf16(&units.collect::<Vec<_>>()).ok()
+            })
+            .filter(|between| between.chars().all(is_word_char));
+        match (between, changed.last_mut()) {
+            (Some(between), Some(name)) => {
+                name.push_str(&between);
+                name.push_str(&edit.new_text);
+            }
+            _ => changed.push(edit.new_text.clone()),
+        }
+        last = Some(end);
+    }
+    let count = |text: &String| find_word(text, new_name).count().max(1);
+    changed.iter().map(count).sum()
+}
+
 /// Reads what the language server wants to change, and makes sure that this is only the name.
 fn plan(edit: &Value, root: &Path, symbol: &str, new_name: &str) -> Result<Edits> {
     let proposal = Proposal::read(edit, root, |from, to| {
@@ -185,9 +231,7 @@ fn plan(edit: &Value, root: &Path, symbol: &str, new_name: &str) -> Result<Edits
     for (path, list) in proposal.edits {
         let old = read_file(&path, MAX_FILE_BYTES)?;
         let text = read_source_text(&path)?;
-        // Some servers combine changes that are close to each other into one.
-        let count = |edit: &TextEdit| find_word(&edit.new_text, new_name).count().max(1);
-        let places = list.iter().map(count).sum();
+        let places = count_places(&text, &list, new_name);
         let new = apply_edits(&text, list)
             .filter(|new| differ_only_in_name(&text, new, symbol, new_name))
             .ok_or_else(|| {
@@ -241,6 +285,14 @@ fn checked_move(
         return Err(refused(format!("there already is a file named {expected}")));
     }
     Ok((from, new))
+}
+
+/// Returns the one-based numbers of the lines that differ. A new name leaves their number as it is.
+fn changed_lines(old: &[u8], new: &[u8]) -> Vec<u32> {
+    let lines = |text| <[u8]>::split(text, |&byte| byte == b'\n');
+    let pairs = (1..).zip(lines(old).zip(lines(new)));
+    let changed = pairs.filter(|(_, (old, new))| old != new);
+    changed.map(|(line, _)| line).collect()
 }
 
 /// Compares everything but the two names, and what it takes to keep the old one for others, such as
@@ -349,7 +401,7 @@ pub fn format_rename_text(summary: &RenameSummary) -> String {
     };
     lines.push(format!("{verb} {old} -> {new}: {extent}."));
     let files = summary.files.iter();
-    lines.extend(files.map(|file| format!("  {} ({})", file.path, file.count)));
+    lines.extend(files.map(|file| format!("  {}:{}", file.path, describe_lines(&file.lines))));
     let moved = summary.moved.iter();
     lines.extend(moved.map(|(from, to)| format!("  {from} -> {to}")));
     if !summary.mentions.is_empty() {
@@ -387,6 +439,30 @@ mod tests {
     fn apply(text: &str, edits: Vec<Value>) -> Option<String> {
         let edits = edits.into_iter().map(serde_json::from_value);
         apply_edits(text, edits.collect::<std::result::Result<_, _>>().unwrap())
+    }
+
+    #[test]
+    fn places_are_counted_and_not_edits() {
+        let count = |text: &str, edits: Vec<Value>| {
+            let edits = edits.into_iter().map(serde_json::from_value);
+            let edits: Vec<TextEdit> = edits.collect::<std::result::Result<_, _>>().unwrap();
+            count_places(text, &edits, "taxRate")
+        };
+        let text = "rate(rate, \u{1F600}rate)\nrate";
+        let whole = [(0, 0, 4), (0, 5, 9), (0, 13, 17), (1, 0, 4)];
+        let whole = whole.map(|(line, from, to)| edit(line, from, to, "taxRate"));
+        assert_eq!(count(text, whole.to_vec()), 4);
+        // Only what differs, as `kotlin-lsp` does it.
+        let starts = [(0, 0), (0, 5), (0, 13), (1, 0)];
+        let split = starts.map(|(line, at)| {
+            [
+                edit(line, at, at + 1, "t"),
+                edit(line, at + 2, at + 2, "xRa"),
+            ]
+        });
+        assert_eq!(count(text, split.concat()), 4);
+        let combined = edit(0, 0, 9, "taxRate(taxRate");
+        assert_eq!(count(text, vec![combined]), 2);
     }
 
     /// A project with `price.ts` and `cart.ts`, and its canonical root.

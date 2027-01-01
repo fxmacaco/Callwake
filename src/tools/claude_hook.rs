@@ -1,6 +1,7 @@
 //! Answers the hooks of Claude Code: `PostToolUse`, so that the model sees the result of a check
 //! right after its edit, and `Stop`, so that it does not finish while there are errors. See
-//! [`crate::tools::guard`] for the latter, which also needs `UserPromptSubmit`.
+//! [`crate::tools::guard`] for the latter, which also needs `UserPromptSubmit`, and
+//! [`crate::tools::before`] for `PreToolUse`.
 //!
 //! Claude Code writes an event to the standard input. Of the output of a hook, the model only gets
 //! what is in a JSON answer with exit code 0. The text of `callwake hook --file` would not reach it.
@@ -15,12 +16,15 @@ use crate::daemon::root::Language;
 use crate::error::{CallwakeError, Result};
 use crate::lsp::uri::display_path;
 use crate::lsp::verdict::CheckStatus;
-use crate::tools::confine_to_workspace_of;
 use crate::tools::guard::{self, Session};
 use crate::tools::hook::check_edited_file;
+use crate::tools::{before, confine_to_workspace_of};
 
 /// The only event that comes after an edit and names the file.
 const EVENT: &str = "PostToolUse";
+
+/// Comes before Claude reads or edits a file, and can keep it from that.
+const BEFORE_EVENT: &str = "PreToolUse";
 
 /// Comes before Claude ends its turn, and can keep it from that.
 const STOP_EVENT: &str = "Stop";
@@ -61,6 +65,22 @@ pub async fn execute_claude_hook(max_wait: Duration) -> Result<()> {
                 None => Ok(()),
             };
         }
+        Some(BEFORE_EVENT) => {
+            let file = event.pointer("/tool_input/file_path");
+            let Some(file) = file.and_then(Value::as_str).map(PathBuf::from) else {
+                return Ok(());
+            };
+            if Language::from_path(&file).is_err() {
+                return Ok(());
+            }
+            let Some(base) = base_dir(&file)? else {
+                return Ok(());
+            };
+            return match before::prepare(&event, &file, &base, &session_dirs(&event)?).await {
+                Some(answer) => print_answer(&answer),
+                None => Ok(()),
+            };
+        }
         _ => {}
     }
     let Some(file) = edited_file(&event)? else {
@@ -76,7 +96,11 @@ pub async fn execute_claude_hook(max_wait: Duration) -> Result<()> {
                 // The check is worth more than the memory of it.
                 let _ = session.record_edit(&file);
             }
-            let report = check_edited_file(&dir, &file, max_wait, Some(CLIENT)).await;
+            let known = session
+                .as_ref()
+                .map(before::known_errors)
+                .unwrap_or_default();
+            let report = check_edited_file(&dir, &file, max_wait, Some(CLIENT), &known).await;
             if let (CheckStatus::Unavailable, Some(reason)) = (report.status, &report.reason) {
                 let reason = format!("{}: {reason}", language.display_name());
                 if session.is_some_and(|session| !session.is_new(&reason)) {
@@ -143,8 +167,8 @@ fn edited_file(event: &Value) -> Result<Option<PathBuf>> {
     let name = event.get("hook_event_name").and_then(Value::as_str);
     if name != Some(EVENT) {
         return Err(CallwakeError::Protocol(format!(
-            "'callwake hook --claude' only answers {EVENT}, {STOP_EVENT} and {PROMPT_EVENT} events, \
-             not {}",
+            "'callwake hook --claude' only answers {EVENT}, {BEFORE_EVENT}, {STOP_EVENT} and \
+             {PROMPT_EVENT} events, not {}",
             name.unwrap_or("one without a name")
         )));
     }

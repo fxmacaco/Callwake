@@ -147,7 +147,7 @@ fn environment() -> String {
 fn install_servers() -> TempDir {
     let dir = TempDir::new().expect("create installation");
     let bin = dir.path().join("bin");
-    for name in ["vtsls", "pyright-langserver"] {
+    for name in ["vtsls", "pyright-langserver", "clangd"] {
         install_server(&bin, name, None);
     }
     let config = dir.path().join("config");
@@ -233,6 +233,14 @@ impl Workspace {
         let workspace = Self::empty(behavior);
         workspace.write("pyproject.toml", "[project]\nname = \"demo\"\n");
         workspace.write("callwake.toml", "[servers.python]\npreset = \"pyright\"\n");
+        workspace
+    }
+
+    /// C++ project checked with `clangd`.
+    pub fn cpp(behavior: &str) -> Self {
+        let workspace = Self::empty(behavior);
+        workspace.write("compile_flags.txt", "-std=c++17\n");
+        workspace.write("callwake.toml", "[servers.cpp]\npreset = \"clangd\"\n");
         workspace
     }
 
@@ -1060,12 +1068,17 @@ pub mod fake_server {
                         .into_iter()
                         .filter(|(file, _)| file == name)
                         .map(|(_, message)| diagnostic(&message))
+                        .chain(self.unused_import(name))
                         .collect();
                     respond(id, json!({ "kind": "full", "items": items }));
                     self.pulls += 1;
                     if self.behavior == "native" && self.pulls == 1 {
                         self.report_config(uri);
                     }
+                }
+                "textDocument/codeAction" => {
+                    let context = &message["params"]["context"];
+                    respond(id, self.import_actions(uri, context));
                 }
                 "textDocument/diagnostic" if self.behavior == "rejects-at-shutdown" => {
                     let text = format!("pulled from server {}", self.instance);
@@ -1276,12 +1289,63 @@ pub mod fake_server {
             );
         }
 
-        /// The files in the workspace that contain the word `broken`, and what is wrong.
+        /// The files in the workspace that contain the word `broken` or use `tax` without an import,
+        /// and what is wrong.
         fn errors(&self) -> Vec<(String, String)> {
             let broken = self.files_with("broken").into_iter();
-            broken
+            let mut errors: Vec<_> = broken
                 .map(|name| (name.clone(), format!("{name} is broken")))
-                .collect()
+                .collect();
+            for name in self.files_with("tax();") {
+                if !self.files_with("{ tax }").contains(&name) {
+                    errors.push((name, "Cannot find name 'tax'.".to_string()));
+                }
+            }
+            errors
+        }
+
+        /// The hint for a file with an import of `unused`.
+        fn unused_import(&self, name: &str) -> Option<Value> {
+            let text = fs::read_to_string(self.root().join(name)).ok()?;
+            let is_import = |line: &str| line.starts_with("import { unused }");
+            let line = text.lines().position(is_import)?;
+            let mut hint = diagnostic("'unused' is declared but its value is never read.");
+            hint["severity"] = json!(4);
+            hint["range"]["start"]["line"] = json!(line);
+            hint["range"]["end"]["line"] = json!(line);
+            Some(hint)
+        }
+
+        /// Offers an import from each file with a function `tax`, the removal of what is not used,
+        /// and what nobody has asked for.
+        fn import_actions(&self, uri: &str, context: &Value) -> Value {
+            let action = |start: u64, end: u64, text: &str| {
+                let at = |line: u64| json!({ "line": line, "character": 0 });
+                let range = json!({ "start": at(start), "end": at(end) });
+                let edits = json!([{ "range": range, "newText": text }]);
+                json!({ "title": "Change it", "edit": { "changes": { uri: edits } } })
+            };
+            if context["only"][0] == "source.removeUnusedImports" {
+                let (_, name) = uri.rsplit_once('/').expect("document URI");
+                let hint = self.unused_import(name);
+                let line = hint.and_then(|hint| hint["range"]["start"]["line"].as_u64());
+                let removal = line.map(|line| action(line, line + 1, ""));
+                return Value::Array(removal.into_iter().collect());
+            }
+            let message = context["diagnostics"][0]["message"].as_str();
+            if !message.is_some_and(|message| message.contains("'tax'")) {
+                return json!([]);
+            }
+            let mut actions = vec![action(0, 0, "declare function tax();\n")];
+            for name in self.files_with("export function tax") {
+                let module = name.trim_end_matches(".ts");
+                actions.push(action(
+                    0,
+                    0,
+                    &format!("import {{ tax }} from './{module}';\n"),
+                ));
+            }
+            Value::Array(actions)
         }
 
         fn root(&self) -> &Path {
@@ -1484,6 +1548,28 @@ pub mod fake_server {
                             publish(&uri, Some(version), &format!("version {version}"));
                             progress("end");
                         }
+                    });
+                }
+                // Like `clangd` on a busy machine, where the thread that reads the headers again
+                // only wakes up after the first report and the word that there is nothing to do.
+                "reads-headers-late" => {
+                    let (uri, version) = (uri.to_string(), version.unwrap_or_default());
+                    let status = {
+                        let uri = uri.clone();
+                        move |state: &str| {
+                            let params = json!({ "uri": uri, "state": state });
+                            notify("textDocument/clangd.fileStatus", params);
+                        }
+                    };
+                    if version > 1 {
+                        publish(&uri, Some(version), "old headers");
+                        status("idle");
+                    }
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(100));
+                        status("parsing includes");
+                        publish(&uri, Some(version), &format!("version {version}"));
+                        status("idle");
                     });
                 }
                 _ => publish(

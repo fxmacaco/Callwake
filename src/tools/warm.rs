@@ -1,9 +1,9 @@
-//! Starts slow language servers before they are needed: when the user sends a message, instead of
-//! after the first edit.
+//! Starts language servers before they are needed: when the user sends a message, instead of after
+//! the first edit.
 //!
-//! Only Java takes that long, because its server runs a Gradle or Maven build first. The project is
-//! the one that the session worked on last, the one that it was started in, or one that the message
-//! names. Whether the server may start at all is up to the daemon, as for any other request.
+//! The project is the one that the session worked on last, the one that it was started in, or one that
+//! the message names. If it has several languages, the files that were written last tell which one is
+//! next. Whether a server may start at all is up to the daemon, as for any other request.
 
 use std::collections::HashSet;
 use std::fs;
@@ -15,14 +15,14 @@ use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use crate::daemon::client::PersistentConnection;
-use crate::daemon::root::{resolve_workspace_root, Language};
-use crate::tools::sources::find_source_file;
+use crate::daemon::root::{enclosing_checkout, has_any_manifest, resolve_workspace_root};
+use crate::tools::sources::latest_source_files;
 
 /// The message of the user has to wait for this.
 const TIME_LIMIT: Duration = Duration::from_secs(3);
 
-/// Each of these servers needs more than a gigabyte.
-const MAX_PROJECTS: usize = 1;
+/// Some servers need more than a gigabyte.
+const MAX_SERVERS: usize = 2;
 
 /// How deep projects are looked for by their name, below a directory that contains many.
 const MAX_DEPTH: usize = 2;
@@ -33,14 +33,8 @@ const MAX_DIRS: usize = 2_000;
 /// Shorter names are often ordinary words.
 const MIN_NAME_CHARS: usize = 4;
 
-/// Tells whether it takes long to start the server for `file`.
-pub(crate) fn starts_slowly(file: &Path) -> bool {
-    matches!(Language::from_path(file), Ok(Language::Java))
-}
-
-/// Makes the daemon start a server for what `message` is probably about. `last` is the last file of a
-/// slow language that was edited. Nobody has to know if this fails, since the first check then starts
-/// the server.
+/// Makes the daemon start a server for what `message` is probably about. `last` is the last file that
+/// was edited. Nobody has to know if this fails, since the first check then starts the server.
 pub(crate) async fn prepare(dirs: Vec<PathBuf>, last: Option<PathBuf>, message: String) {
     let work = async {
         let find = move || projects(&dirs, last, &message);
@@ -58,7 +52,7 @@ pub(crate) async fn prepare(dirs: Vec<PathBuf>, last: Option<PathBuf>, message: 
     let _ = timeout(TIME_LIMIT, work).await;
 }
 
-/// Returns a file of each project to prepare, with the workspace that it is in.
+/// Returns a file for each server to prepare, with the workspace that it is in.
 fn projects(dirs: &[PathBuf], last: Option<PathBuf>, message: &str) -> Vec<(PathBuf, PathBuf)> {
     let mut roots: Vec<PathBuf> = Vec::new();
     for dir in dirs {
@@ -69,26 +63,26 @@ fn projects(dirs: &[PathBuf], last: Option<PathBuf>, message: &str) -> Vec<(Path
         }
     }
     let root_of = |file: &Path| roots.iter().find(|root| file.starts_with(root)).cloned();
-    let first_file = |dir: &Path| {
-        let file = find_source_file(dir, starts_slowly)?;
-        let root = root_of(&file)?;
-        Some((file, root))
+    let files_of = |dir: &Path| {
+        let files = latest_source_files(dir).into_iter();
+        let files = files.filter_map(|file| Some((file.clone(), root_of(&file)?)));
+        let files: Vec<_> = files.take(MAX_SERVERS).collect();
+        (!files.is_empty()).then_some(files)
     };
     let last = last.filter(|file| file.is_file());
-    let last = last.and_then(|file| Some((file.clone(), root_of(&file)?)));
+    let last = last.and_then(|file| Some(vec![(file.clone(), root_of(&file)?)]));
     let named = || roots.iter().find_map(|root| named_project(root, message));
     let current = || {
         let mut projects = roots.iter().filter(|root| is_project(root));
-        projects.find_map(|root| first_file(root))
+        projects.find_map(|root| files_of(root))
     };
     // What the message says is more recent than what was done before.
-    let named = named().and_then(|dir| first_file(&dir));
-    let found = named.or(last).or_else(current);
-    found.into_iter().take(MAX_PROJECTS).collect()
+    let named = named().and_then(|dir| files_of(&dir));
+    named.or(last).or_else(current).unwrap_or_default()
 }
 
 fn is_project(dir: &Path) -> bool {
-    Language::Java.has_manifest(dir)
+    has_any_manifest(dir) || enclosing_checkout(dir) == Some(dir)
 }
 
 /// Returns the project below `root` whose directory is named in `message`. The longest name wins,
@@ -134,9 +128,11 @@ fn named_project(root: &Path, message: &str) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::SystemTime;
+
     use super::*;
 
-    /// A directory with two projects in Java and one without a build, and its canonical path.
+    /// A directory with two projects and one that is none, and its canonical path.
     fn workspace() -> (tempfile::TempDir, PathBuf) {
         let tmp = tempfile::tempdir().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
@@ -177,8 +173,14 @@ mod tests {
         assert_eq!(find(Some(&last), "go on"), Some(last.clone()));
         assert_eq!(find(Some(&root.join("gone.java")), "go on"), None);
         assert_eq!(find(None, "go on"), None);
-        // Started in a project.
-        let inside = projects(&[root.join("shop")], None, "go on");
-        assert_eq!(inside, [(last, root.join("shop"))]);
+        // Started in a project, with the language first that was used last.
+        let shop = root.join("shop");
+        let script = shop.join("tool.py");
+        fs::write(&script, "").unwrap();
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let file = fs::File::options().write(true).open(&script).unwrap();
+        file.set_modified(later).unwrap();
+        let inside = projects(std::slice::from_ref(&shop), None, "go on");
+        assert_eq!(inside, [(script, shop.clone()), (last, shop)]);
     }
 }

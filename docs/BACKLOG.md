@@ -5,7 +5,7 @@ Ideas that came up while fixing false cleans for 0.7.2 and were left out on purp
 - **Skip the compiler run for unchanged Rust files.** Needs proof that the file watcher has not missed anything, including build scripts and environment variables.
 - **Other compiler configurations.** Rust targets behind `required-features`, inactive features and other platforms are not compiled. Neither does a plain `cargo check`, but the scope could say so.
 - **Files outside of every `tsconfig.json`.** They are checked with default options, which `tsc -p` would not do.
-- **The harness for Go**, with `go vet` as the reference, and in CI on Linux and macOS.
+- **The comparison with compilers in CI.** `scripts/truth-harness.mjs` covers eight languages, but needs their servers and compilers, so it only runs by hand.
 - **Configuration files below `build` and `dist`.** The watcher notices source files there, but not a `tsconfig.json` or `Cargo.toml`.
 - **Rust edits with a restored modification time.** `cargo` itself takes such a file for unchanged, and so does every check that relies on it.
 - **Closed files in TypeScript projects.** The servers notice new and deleted ones with watchers of their own, and are only told to read changed ones again. Announcing support for relative patterns would leave that to Callwake, including `node_modules`.
@@ -29,13 +29,16 @@ Left out while closing security holes for 0.8.0:
 - **The owner of the daemon's pipe.** Another user on Windows could create the pipe first. The client could check who owns it before it sends anything.
 - **Audits on a schedule.** `cargo audit` only runs with changes, but new advisories appear at any time.
 - **Attestations in `callwake update`.** It only compares checksums. Verifying a signature needs a library or the GitHub CLI.
-- **A command to trust a project**, such as `callwake trust`, instead of editing `config.toml`.
 - **Logs and statistics without a home directory.** They go to `callwake` in the shared temporary directory, where another user could have created it first.
 - **Paths within flags.** `RUSTFLAGS`, `CFLAGS` and the like can name files of an untrusted workspace. Removing them needs a parser for each.
 
 Left out while running Cargo in the daemon for 0.8.0:
 
-- **Directories with Rust files that no crate compiles.** `check` on such a file says so, but `check` on its directory only covers the crates and does not mention the file.
-- **Callers in other packages.** `check` on a file compiles its package, and names it in the scope. The packages that depend on it could be compiled as well, which takes longer.
 - **Clippy.** The daemon could run `cargo clippy` instead of `cargo check`, for users who ask for it.
 - **Progress of a long compiler run.** A `partial` result could say how many crates are done.
+
+Left out for 1.2.0:
+
+- **Faster dependents in Java.** After a method was renamed, `check --dependents` opens every file that may use it. In a plugin with many classes, that took 10 to 20 s, while a check of one file takes less than a second.
+- **Planted errors in larger projects for TypeScript, Go, C# and Kotlin.** These were only compared with the compiler in small projects ([docs/TESTING.md](TESTING.md)).
+- **`kotlin-lsp` from `callwake setup`.** It is an alpha version, so setup only names its page.

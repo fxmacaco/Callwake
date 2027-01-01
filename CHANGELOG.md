@@ -6,6 +6,55 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2027-01-01
+
+Callwake now speaks up at the right moment: it offers an outline before a huge file is read, and only holds Claude Code back for errors that it has caused. It describes a project in a page, adds missing imports, takes changes back, finds files and libraries that nothing uses, and learns C# and Kotlin. The list of MCP tools has not become longer. Its answers were compared with the compilers of eight languages, which has shown most of the mistakes that are corrected below.
+
+### Upgrading
+
+- Run `callwake install --client claude --with-hook` again to add the new `PreToolUse` event to Claude Code.
+
+### Added
+
+- **`callwake map`**, or `outline` of a directory for MCP, describes a project in about a page: its languages, where it starts, and the files that others need most, with what these are for.
+- **`callwake check --fix`**, or `fix` for the MCP tool, adds missing imports and removes unused ones. An import is only added if it is clear which one is meant, and new errors undo everything.
+- **`callwake undo`** takes back the last rename, move, deletion or correction of imports, unless the files were changed since. The MCP tools `rename`, `delete` and `check` accept `undo`.
+- **`callwake unused`** also lists files that nothing imports, and libraries in `package.json`, `Cargo.toml`, `pyproject.toml`, `requirements.txt` and `go.mod` that nothing names.
+- **C#** with `roslyn-language-server` of Microsoft or `csharp-ls`, and **Kotlin** with `kotlin-lsp` of JetBrains. As with Java, only in trusted projects, because loading one runs its build. `callwake tests` knows `dotnet test`, and Gradle and Maven for Kotlin.
+- `context`, `outline` and `find` take several names or files in one call. For MCP, separate them with commas.
+- Before Claude Code reads a file with 500 lines or more as a whole, it gets the outline of it once, and can then read the lines that it needs, or everything after all.
+- `docs/BENCHMARKS.md` compares three whole tasks that Claude Code did with and without Callwake.
+- `docs/TESTING.md` describes how errors are written into files on purpose to compare the answers with those of real compilers, with the results and what they do not cover. `scripts/truth-harness.mjs` now also covers Go, Java, Kotlin, C# and C++, with 140 kinds of errors in all.
+- The install scripts start `callwake setup`, which asks before it changes anything. `CALLWAKE_NO_SETUP=1` skips that.
+
+### Changed
+
+- Claude Code is only held back at the end for errors that its edits have caused. Those that were there before are counted, and you are told once.
+- With the hooks of Claude Code, the server for every language starts when you send a message, and not only the one for Java.
+- `callwake setup` asks for a directory when it is started in the home directory, instead of looking through everything in it.
+- `callers` lists every line of a call and says when the answer is complete, and `rename` lists the changed lines instead of their number. In a test, agents had searched for both again to make sure.
+- `check` on a directory leaves out Python files that the configuration of Pyright excludes, as `pyright -p .` does, and says how many there are.
+- The modules of a Gradle or Maven build share one server, and so do C# projects that refer to each other without a solution. Each used to have one of its own, which did not notice changes in the others.
+- `jdtls` 1.64 needs Java 25. `callwake setup` and `doctor` now ask for the version that the installed `jdtls` needs.
+- Servers for C# also start if .NET comes from Homebrew or the install script of Microsoft and `DOTNET_ROOT` is not set.
+- The install scripts find the latest release without the API of GitHub, which only answers 60 times per hour and network.
+- If a language server cannot start, the reason includes what it has said itself.
+- All documents were compared with what Callwake does now: the variables of the install scripts are described, the architecture and the forms for issues name all language servers, the security policy names `callwake update`, and the website shows the install scripts and current numbers.
+
+### Fixed
+
+- A Rust error in the code of a macro, such as `assert_eq!` with two types that cannot be compared, was reported in the file of Rust or of the library that defines the macro, and the check of the edited file was `partial`. It is now reported in the line that uses the macro.
+- After a Java file was deleted, or a class in a file with another name was used, `check --dependents`, `review` and the hook at the end left out files in the same package that still used it, and could report that all was well.
+- The first check of a Java file after another one was changed could still be about the old code.
+- Changes of files outside of a project that it uses could go unnoticed: C and C++ headers, libraries in `extraPaths` of Pyright, and modules in the same `go.work`.
+- A new, changed or deleted Python library in the project only counted after five seconds, or not at all. A check of a library after one of a file that imports it waited for 15 seconds and found nothing.
+- With `compile_flags.txt`, a `.h` file of a C++ project was taken for C, and had an error that no compiler reports.
+- After a change of `compile_commands.json`, `compile_flags.txt` or `.clangd`, checks still used the old options for some seconds.
+- After an edit of a C or C++ file and one of its headers, a busy computer could get an answer that was still about the old header, without the new errors.
+- On macOS, a check could miss a change of another file that was made just before, because the system reports changes late. Checks on macOS and Linux now wait until all of them are known.
+- A Go file that was deleted and restored could be reported as missing until the server was restarted, and checks were often `partial` after a file was added.
+- The type in `static Cart total()` was taken for a definition of `Cart`.
+
 ## [1.1.0] - 2026-12-30
 
 Callwake now helps with a change from start to end: it finds code by its name, shows who calls it, moves files and deletes what nothing uses, and sums up everything before a commit. It runs the tests of Java, C and C++ projects, and Java no longer starts with a long wait.

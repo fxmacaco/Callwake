@@ -2,7 +2,7 @@
 
 These measurements are from before the project was called Callwake. Commands, paths and symbols are written with the names of today, and the commits of this repository that they name are not part of its history.
 
-Measurements of Callwake 0.7.0 on four repositories, taken with [`scripts/bench-v070.mjs`](https://github.com/fxmacaco/callwake/blob/main/scripts/bench-v070.mjs). The tables are rounded from the raw samples in [`bench/v070-windows.json`](https://github.com/fxmacaco/callwake/blob/main/bench/v070-windows.json). Results of older versions are [listed separately](#older-results).
+Measurements of Callwake 0.7.0 on four repositories, taken with [`scripts/bench-v070.mjs`](https://github.com/fxmacaco/callwake/blob/main/scripts/bench-v070.mjs). The tables are rounded from the raw samples in [`bench/v070-windows.json`](https://github.com/fxmacaco/callwake/blob/main/bench/v070-windows.json). Results of older versions are [listed separately](#older-results). How often the answers are right is a question of its own, which [docs/TESTING.md](TESTING.md) answers.
 
 In short: after an edit, Callwake answers faster than `pyright` and `tsc`, and slower than an incremental `cargo check`. Repeated questions about unchanged files take a few milliseconds over MCP.
 
@@ -42,6 +42,25 @@ python bench/video/measure.py --repos /path/to/repos --path node_modules/.bin   
 python bench/video/render.py                                                    # draws the animation from it
 ```
 
+## Whole tasks with and without Callwake
+
+The numbers above are for single questions. This is what Claude Code used for three whole tasks, each given to one agent that had Callwake and one that did not, on 2026-12-31. The project is Callwake 1.1.0 itself, with about 50,800 lines of Rust.
+
+| Task | Without Callwake | With Callwake | |
+| --- | ---: | ---: | ---: |
+| Rename the method `ProgressTracker::state`, one of many things with this name | 27,448 and 17,869 tokens | 12,847 and 10,129 tokens | 49% fewer |
+| List all functions that call `confine_path_in_workspace`, and the callers of those | 21,207 and 18,689 tokens | 12,809 and 13,257 tokens | 35% fewer |
+| Explain how `rename` works, from the command line to the files | 40,240 tokens | 36,955 tokens | 8% fewer |
+
+All ten results were right: the renamed copies are identical and compile, the lists match a separate search of the source, and all line numbers in the explanations are correct. So Callwake saved reading here, but did not make the answers better.
+
+- **The more a task is about reading code, the less Callwake helps.** To explain how something works, both agents read the same functions.
+- Two runs per cell, or one for the last task, are few. The two runs without Callwake of the first task differ by a third, so take the percentages, which compare the averages, as a rough size.
+- Between the first and the second run with Callwake, `callers` and `rename` were changed to list all lines, because the agents had searched for them again. The last task was not repeated.
+- Tokens are what the conversation grew by, from the first request to the end of the last reply. The roughly 48,000 tokens that each agent starts with are the same on both sides and are left out. As every request sends the whole conversation again, fewer steps also save: the agents with Callwake made 3 to 4 requests for the first two tasks, and the others 4 to 5.
+- The agents were subagents of Claude Code with Claude Sonnet 5.6. They ran `callwake` as a command that the task described in 154 tokens, with the project already loaded. The MCP server, which takes about 528 tokens for its tools, and the hooks were not part of this.
+- Times are left out, because the agents ran at the same time.
+
 ## Setup
 
 | | |
@@ -55,7 +74,7 @@ python bench/video/render.py                                                    
 | Rust | rustc and rust-analyzer 1.100.1 |
 | Python | pyright 1.1.414, from the `.venv` of the project |
 | TypeScript | typescript-language-server 6.1.0, TypeScript 6.0.3 |
-| Go | Not measured, [see below](#go) |
+| Go | Measured later with 1.2.0, [see below](#go) |
 | Runner | Node.js 26.15.1 |
 
 | Repository | Commit | Checked and edited | `outline` | `impact` |
@@ -132,7 +151,18 @@ It stops the running daemon before each repository, keeps its calls out of your 
 
 ## Go
 
-`go` and `gopls` were not installed on this machine, so there are no Go results. [`scripts/verify-gopls.mjs`](https://github.com/fxmacaco/callwake/blob/main/scripts/verify-gopls.mjs) is prepared but has not run against a real `gopls` yet. It creates a small Go module, checks the answers of `doctor`, `check`, `impact` and `outline`, and times them:
+`go` and `gopls` were not installed when the tables above were measured. [`scripts/verify-gopls.mjs`](https://github.com/fxmacaco/callwake/blob/main/scripts/verify-gopls.mjs) creates a small Go module with three packages, checks the answers of `doctor`, `check`, `impact` and `outline`, and times them. With Callwake 1.2.0, Go 1.27.5 and `gopls` 0.25.0 on Windows 11, on 2027-01-01, all answers were right:
+
+| Command | Runs | Median | p95 |
+| --- | ---: | ---: | ---: |
+| First `callwake check`, cold | 1 | 3.32 s | |
+| `callwake check`, file unchanged | 31 | 63.7 ms | 78.4 ms |
+| `callwake check` after an edit | 1 | 80.4 ms | |
+| `callwake impact` | 31 | 78.6 ms | 122.6 ms |
+| `callwake outline` | 31 | 41.8 ms | 43.4 ms |
+| `go vet` on the whole module | 3 | 1.24 s | 1.25 s |
+
+The times include starting the process. `go vet` looks at all packages, and `check` only at one file. The module is tiny, so this says little about large projects. To repeat it:
 
 ```bash
 go install golang.org/x/tools/gopls@latest

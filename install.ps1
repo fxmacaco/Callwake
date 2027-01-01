@@ -1,5 +1,6 @@
 # callwake installer for Windows (x64 & ARM64)
 # Usage: irm https://raw.githubusercontent.com/fxmacaco/callwake/main/install.ps1 | iex
+# Then starts `callwake setup`, which asks before it changes anything. CALLWAKE_NO_SETUP=1 skips it.
 $ErrorActionPreference = 'Stop'
 
 $Repo = 'fxmacaco/callwake'
@@ -31,13 +32,16 @@ function Get-CallwakeVersion {
         return "v$v"
     }
 
-    $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+    # The API of GitHub would tell as well, but only answers 60 times per hour and network.
+    $latestUrl = "https://github.com/$Repo/releases/latest"
     $headers = @{ 'User-Agent' = 'callwake-installer' }
-    $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers
-    if (-not $release.tag_name) {
-        throw "Failed to determine latest callwake release tag from $apiUrl"
+    $response = (Invoke-WebRequest -Uri $latestUrl -Headers $headers -Method Head -UseBasicParsing).BaseResponse
+    # Windows PowerShell and PowerShell 7 keep the address that this has led to in different places.
+    $releaseUrl = if ($response.ResponseUri) { $response.ResponseUri } else { $response.RequestMessage.RequestUri }
+    if ("$releaseUrl" -notmatch '/releases/tag/(v[^/]+)$') {
+        throw "Failed to determine latest callwake release tag from $latestUrl"
     }
-    return [string]$release.tag_name
+    return $Matches[1]
 }
 
 function Add-ToUserPath {
@@ -161,11 +165,14 @@ try {
     Write-Host ""
     Write-Host "Installed callwake $version to $destPath"
     Write-Host ""
-    Write-Host "Next steps:"
-    Write-Host "  callwake doctor"
-    Write-Host "  callwake install --dry-run"
 } finally {
     if (Test-Path $tmpDir) {
         Remove-Item -Path $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+if ($env:CALLWAKE_NO_SETUP -or [Console]::IsInputRedirected) {
+    Write-Host "Next step, in the directory with your projects: callwake setup"
+} else {
+    & $destPath setup
 }

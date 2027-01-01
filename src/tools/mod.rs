@@ -1,4 +1,5 @@
 pub mod affected;
+mod before;
 mod build_tests;
 pub mod callers;
 pub mod changes;
@@ -12,14 +13,19 @@ pub mod find;
 pub mod guard;
 pub mod hook;
 pub mod impact;
+pub mod imports;
+pub mod leftovers;
+pub mod map;
 pub mod move_file;
 pub mod outline;
 pub mod path_filter;
 mod python_moves;
 pub mod rename;
 pub mod review;
+pub mod several;
 pub mod sources;
 pub mod tsconfig;
+pub mod undo;
 pub mod unused;
 mod warm;
 

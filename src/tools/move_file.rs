@@ -81,6 +81,11 @@ pub async fn execute_move(
                 let plan = move || python_edits(&project, &root, &from, &to);
                 spawn_blocking(plan).await.map_err(std::io::Error::from)??
             }
+            // The code does not depend on where a file is.
+            Language::Kotlin | Language::CSharp => Edits {
+                files: Vec::new(),
+                moves: vec![(from, to)],
+            },
             _ => server_edits(backend, language, &from, &to, &root).await?,
         }
     };
@@ -112,6 +117,7 @@ pub async fn execute_move(
         let judge = Judge {
             backend,
             workspace_root: &root,
+            label: format!("move {} -> {}", summary.from, summary.to),
             normalize: &|message| names.without_paths(message),
             tolerates: |_| false,
         };

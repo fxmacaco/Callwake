@@ -5,6 +5,7 @@
 //! trusts it. For any other project, the report contains the command.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime};
@@ -31,7 +32,7 @@ use crate::tools::build_tests::{
     gradle_failures, is_java_test, java_test, CmakeBuild, CmakeBuilds,
 };
 use crate::tools::check::describe_files;
-use crate::tools::dependents::{c_includes, find_dependents, project_dir};
+use crate::tools::dependents::{c_includes, find_dependents, project_dir, History};
 use crate::tools::format_path_display;
 use crate::tools::path_filter::is_test_file;
 use crate::tools::sources::collect_source_files;
@@ -218,7 +219,11 @@ pub(crate) async fn execute_tests_in(
 ) -> Result<AffectedTests> {
     let cwd = std::env::current_dir()?;
     let files = files.to_vec();
-    let find = move || find_tests(&root, &cwd, &files);
+    let changed = files.iter();
+    let changed = changed.filter_map(|file| confine_maybe_gone(file, &cwd, &root).ok());
+    let history = History::of(&root, &changed.collect::<Vec<_>>()).await;
+    let history = history.without_guesses();
+    let find = move || find_tests(&root, &cwd, &files, &history);
     let mut found = spawn_blocking(find).await.map_err(std::io::Error::from)??;
     if run {
         let global = load_user_config()?;
@@ -231,7 +236,12 @@ pub(crate) async fn execute_tests_in(
     Ok(found)
 }
 
-fn find_tests(root: &Path, cwd: &Path, files: &[PathBuf]) -> Result<AffectedTests> {
+fn find_tests(
+    root: &Path,
+    cwd: &Path,
+    files: &[PathBuf],
+    history: &History,
+) -> Result<AffectedTests> {
     if files.is_empty() {
         return Err(CallwakeError::Protocol(
             "name the files that were changed".to_string(),
@@ -244,7 +254,7 @@ fn find_tests(root: &Path, cwd: &Path, files: &[PathBuf]) -> Result<AffectedTest
     }
     let mut causes = changed.clone();
     causes.extend(headers_of(&changed, root));
-    let found = find_dependents(root, &causes);
+    let found = find_dependents(root, &causes, history);
     let display = |path: &Path| format_path_display(path, Some(cwd));
 
     let mut tests = AffectedTests {
@@ -367,6 +377,12 @@ fn confine_maybe_gone(file: &Path, cwd: &Path, root: &Path) -> Result<PathBuf> {
     dir.map(|dir| dir.join(name)).or(confined)
 }
 
+fn has_extension_in(dir: &Path, extension: &str) -> bool {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut names = entries.map(|entry| PathBuf::from(entry.file_name()));
+    names.any(|name| name.extension().is_some_and(|end| end == extension))
+}
+
 enum Planned {
     /// The file has no tests of its own.
     NoTest,
@@ -449,8 +465,21 @@ fn plan_for(file: &Path, language: Language, root: &Path) -> Planned {
                 None => Planned::NoTest,
             }
         }
-        Language::Java => {
-            if !is_java_test(name.trim_end_matches(".java")) {
+        Language::CSharp => {
+            // `CartTests.cs`, in a project of its own.
+            let stem = name.trim_end_matches(".cs");
+            if !(stem.ends_with("Test") || stem.ends_with("Tests")) {
+                return Planned::NoTest;
+            }
+            let dirs = file.ancestors().skip(1);
+            let mut dirs = dirs.take_while(|dir| dir.starts_with(root));
+            match dirs.find(|dir| has_extension_in(dir, "csproj")) {
+                Some(dir) => Planned::Run(Plan::new(dir, "dotnet", &["test"]), stem.to_string()),
+                None => Planned::NoRunner,
+            }
+        }
+        Language::Java | Language::Kotlin => {
+            if !is_java_test(name.trim_end_matches(".java").trim_end_matches(".kt")) {
                 return Planned::NoTest;
             }
             let Some(test) = java_test(file, root) else {
@@ -524,6 +553,12 @@ impl TestRun {
             classes
                 .flat_map(|class| ["--tests".to_string(), class])
                 .collect()
+        } else if plan.program == "dotnet" {
+            let classes: Vec<String> = targets
+                .iter()
+                .map(|class| format!("FullyQualifiedName~{class}"))
+                .collect();
+            vec!["--filter".to_string(), classes.join("|")]
         } else if plan.program == "mvn" {
             vec![format!("-Dtest={}", targets.join(","))]
         } else {
@@ -586,6 +621,7 @@ async fn run_plan(
         "cargo" => Language::Rust,
         "go" => Language::Go,
         "gradle" | "mvn" => Language::Java,
+        "dotnet" => Language::CSharp,
         "ctest" => Language::Cpp,
         _ => Language::TypeScript,
     };
@@ -909,7 +945,8 @@ mod tests {
             fs::write(path, text).unwrap();
         }
         let cwd = fs::canonicalize(tmp.path()).unwrap();
-        let found = find_tests(&cwd, &cwd, &[PathBuf::from(changed)]).unwrap();
+        let found = find_tests(&cwd, &cwd, &[PathBuf::from(changed)], &History::default());
+        let found = found.unwrap();
         let commands = found.runs.iter().map(|run| {
             let dir = run.plan.dir.strip_prefix(&cwd).unwrap().to_string_lossy();
             format!("{dir}> {}", run.command)
@@ -1051,6 +1088,38 @@ mod tests {
     }
 
     #[test]
+    fn tests_of_csharp_and_kotlin_run_with_their_build() {
+        let test = "using Shop;\nnamespace Shop.Tests;\npublic class CartTests { Cart c; }";
+        let files = [
+            ("Shop.slnx", ""),
+            ("Shop/Shop.csproj", ""),
+            ("Shop/Cart.cs", "namespace Shop;\npublic class Cart {}"),
+            ("Shop.Tests/Shop.Tests.csproj", ""),
+            ("Shop.Tests/CartTests.cs", test),
+            (
+                "Shop.Tests/Helper.cs",
+                "using Shop;\nclass Helper { Cart c; }",
+            ),
+        ];
+        let (found, _) = commands(&files, "Shop/Cart.cs");
+        assert_eq!(
+            found,
+            ["Shop.Tests> dotnet test --filter \"FullyQualifiedName~CartTests\""]
+        );
+
+        let files = [
+            ("build.gradle.kts", ""),
+            ("src/main/kotlin/shop/Cart.kt", "package shop\nclass Cart"),
+            (
+                "src/test/kotlin/shop/CartTest.kt",
+                "package shop\nclass CartTest { val cart = Cart() }",
+            ),
+        ];
+        let (found, _) = commands(&files, "src/main/kotlin/shop/Cart.kt");
+        assert_eq!(found, ["> gradle test --tests shop.CartTest"]);
+    }
+
+    #[test]
     fn tests_in_c_are_built_first() {
         let commands_file = r#"[
 { "directory": "build", "file": "../src/price.c", "output": "CMakeFiles/price.dir/price.c.o" },
@@ -1087,7 +1156,8 @@ mod tests {
             fs::write(path, text).unwrap();
         }
         let find = |changed: &str| {
-            let found = find_tests(&root, &root, &[PathBuf::from(changed)]).unwrap();
+            let found = find_tests(&root, &root, &[PathBuf::from(changed)], &History::default());
+            let found = found.unwrap();
             let runs = found.runs.into_iter();
             runs.map(|run| format!("{}> {}", run.dir, run.command))
                 .collect::<Vec<_>>()

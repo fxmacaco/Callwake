@@ -238,7 +238,7 @@ footer { border-top: 1px solid var(--line); }
 <header class="top">
   <div class="wrap">
     <a class="lockup" href="#top" aria-label="Callwake, back to top"><img src="logo-dark.svg" width="32" height="32" alt="">Callwake</a>
-    <span class="ver mono">1.1.0</span>
+    <span class="ver mono">1.2.0</span>
     <details class="menu">
       <summary>Menu</summary>
       <nav aria-label="Sections">
@@ -267,7 +267,7 @@ footer { border-top: 1px solid var(--line); }
 <div class="wrap hero">
   <div class="pitch">
     <h1>Language servers, kept warm.</h1>
-    <p class="lede">Callwake is one Rust binary that keeps your language servers running between calls. AI coding agents and editors ask it for diagnostics, references and types over MCP or the command line. The project loads on the first call, and later calls reuse it.</p>
+    <p class="lede">Callwake is one Rust binary that keeps your language servers running between calls. AI coding agents and editors ask it for diagnostics, references and types over MCP or the command line, in ten languages. The project loads on the first call, and later calls reuse it.</p>
     <div class="install">
       <div class="cmd">
         <code id="cargo"><span>cargo install</span> <span>--path .</span> <span>--locked</span></code>
@@ -279,9 +279,9 @@ footer { border-top: 1px solid var(--line); }
       </div>
     </div>
     <dl class="specs">
-      <div><dt>Binary, Windows x64</dt><dd>about 2.6 MB</dd></div>
-      <div><dt>MCP schema</dt><dd>1,530 chars</dd></div>
-      <div><dt>Tests</dt><dd>523 passing</dd></div>
+      <div><dt>Binary, Windows x64</dt><dd>about 3.7 MB</dd></div>
+      <div><dt>MCP schema</dt><dd>2,110 chars</dd></div>
+      <div><dt>Tests</dt><dd>627 passing</dd></div>
       <div><dt>License</dt><dd>MIT</dd></div>
     </dl>
   </div>
@@ -379,9 +379,9 @@ footer { border-top: 1px solid var(--line); }
     </table>
     <table class="facts">
       <caption class="sr">Footprint of Callwake</caption>
-      <tr><th scope="row">MCP schema, all nine tools</th><td>About 529 tokens at 4 characters each</td><td>2,115 chars</td></tr>
+      <tr><th scope="row">MCP schema, all nine tools</th><td>About 528 tokens at 4 characters each</td><td>2,110 chars</td></tr>
       <tr><th scope="row">Daemon status round trip</th><td>Windows 11, process start included, version 0.7.0</td><td>18.7 ms</td></tr>
-      <tr><th scope="row">Binary</th><td>Windows x64, release archive unpacked</td><td>about 2.6 MB</td></tr>
+      <tr><th scope="row">Binary</th><td>Windows x64, version 1.2.0, release archive unpacked</td><td>about 3.7 MB</td></tr>
     </table>
     <div class="term">
       <div class="cap"><span>Reproduce the reference search</span><button type="button" data-copy="repro">Copy</button></div>
@@ -397,7 +397,7 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span></pre>
 <section class="ref" id="mcp">
   <div class="wrap">
     <h2>MCP server and CLI</h2>
-    <p>MCP clients get nine tools for the twelve commands. The full tool schema is 2,115 characters, about 529 tokens.</p>
+    <p>MCP clients get nine tools for the fourteen commands. The full tool schema is 2,110 characters, about 528 tokens.</p>
     <div class="pair">
       <div>
         <h3>Connect an MCP client</h3>
@@ -416,29 +416,34 @@ callwake impact src/router.ts match <span class="nb">--summary-only</span></pre>
         <p><code>callwake install <span class="nb">--print-config</span> json</code> prints the same snippet, and <code>toml</code> prints it for TOML clients.</p>
       </div>
       <div>
-        <h3>Twelve commands</h3>
-        <p>For MCP clients, <code>move</code> is part of <code>rename</code>, <code>find</code> of <code>context</code>, and <code>callers</code> of <code>impact</code>. The others are tools with the same name.</p>
+        <h3>Fourteen commands</h3>
+        <p>For MCP clients, <code>move</code> is part of <code>rename</code>, <code>find</code> of <code>context</code>, <code>callers</code> of <code>impact</code>, and <code>map</code> of <code>outline</code>. <code>undo</code> is an option of those that change code. The others are tools with the same name.</p>
         <table class="list">
-          <tr><th scope="row"><code>check</code></th><td>Diagnostics for a file or directory, errors first, up to 20</td></tr>
+          <tr><th scope="row"><code>check</code></th><td>Diagnostics for a file or directory, errors first, up to 20. With <code class="nb">--fix</code>, corrects the imports first</td></tr>
           <tr><th scope="row"><code>impact</code></th><td>References to a symbol, counted per file, production code first</td></tr>
           <tr><th scope="row"><code>rename</code></th><td>Renames a symbol in the whole project, and undoes it if that leads to new errors</td></tr>
           <tr><th scope="row"><code>move</code></th><td>Moves a file and updates its imports, and undoes it if that leads to new errors</td></tr>
           <tr><th scope="row"><code>delete</code></th><td>Deletes a function or type that nothing uses, or lists its users</td></tr>
+          <tr><th scope="row"><code>undo</code></th><td>Takes back the last change that Callwake has made</td></tr>
+          <tr><th scope="row"><code>map</code></th><td>A project in about a page: where it starts, and which files others need most</td></tr>
           <tr><th scope="row"><code>tests</code></th><td>Finds and runs only the tests that depend on changed files</td></tr>
           <tr><th scope="row"><code>review</code></th><td>Changed functions, their users, new errors and tests to run, before a commit</td></tr>
           <tr><th scope="row"><code>find</code></th><td>Where a name is defined, with its code</td></tr>
           <tr><th scope="row"><code>callers</code></th><td>Who calls a function, who calls those, and so on</td></tr>
-          <tr><th scope="row"><code>unused</code></th><td>Functions, types and constants that nothing uses</td></tr>
+          <tr><th scope="row"><code>unused</code></th><td>Functions, types, constants, files and libraries that nothing uses</td></tr>
           <tr><th scope="row"><code>context</code></th><td>Type signature, documentation and definition of a symbol</td></tr>
           <tr><th scope="row"><code>outline</code></th><td>Symbols in a file with their line ranges</td></tr>
         </table>
         <div class="term">
           <div class="cap"><span>Shell</span><button type="button" data-copy="cli">Copy</button></div>
           <pre id="cli">callwake check src/router.ts
+callwake check src <span class="nb">--fix</span>
 callwake impact src/router.ts match <span class="nb">--summary-only</span>
 callwake rename src/router.ts match lookup
 callwake move src/router.ts src/http/router.ts
 callwake delete src/router.ts oldMatch
+callwake undo
+callwake map
 callwake tests src/router.ts
 callwake review
 callwake find Router.match
@@ -460,15 +465,18 @@ callwake outline src/router.ts</pre>
           <tr><th scope="row">Rust</th><td><code>rust-analyzer</code>, and <code>cargo</code> for <code>check</code></td></tr>
           <tr><th scope="row">Go</th><td><code>gopls</code></td></tr>
           <tr><th scope="row">Java</th><td><code>jdtls</code>, in projects that you trust</td></tr>
+          <tr><th scope="row">Kotlin</th><td><code>kotlin-lsp</code>, in projects that you trust</td></tr>
+          <tr><th scope="row">C#</th><td><code>roslyn-language-server</code>, <code>csharp-ls</code>, in projects that you trust</td></tr>
           <tr><th scope="row">C, C++</th><td><code>clangd</code></td></tr>
         </table>
       </div>
       <div>
         <h3>Other commands</h3>
         <table class="list">
+          <tr><th scope="row"><code>setup</code></th><td>Install the language servers that your projects need, and set up your clients</td></tr>
           <tr><th scope="row"><code>doctor</code></th><td>Show detected servers and daemon health</td></tr>
           <tr><th scope="row"><code>hook <span class="nb">--file</span> &lt;path&gt;</code></th><td>Post-edit check, states its status and lists errors</td></tr>
-          <tr><th scope="row"><code>install <span class="nb">--with-hook</span></code></th><td>The same check after every edit of a coding agent</td></tr>
+          <tr><th scope="row"><code>install <span class="nb">--with-hook</span></code></th><td>The same check after every edit of a coding agent, and no finish while its edits leave errors behind</td></tr>
           <tr><th scope="row"><code>bench</code></th><td>Compare your own checker with a warm daemon</td></tr>
           <tr><th scope="row"><code>stats</code></th><td>Time and token totals, stored locally</td></tr>
           <tr><th scope="row"><code>ui</code></th><td>The same totals in a dashboard on 127.0.0.1:4747</td></tr>
@@ -483,26 +491,27 @@ callwake outline src/router.ts</pre>
 <section class="ref" id="install">
   <div class="wrap">
     <h2>Install</h2>
-    <p>Build Callwake from a checkout. You need Git and Rust 1.91 or newer.</p>
+    <p>The scripts download the binary of the latest release, compare it with its checksum, and start <code>callwake setup</code>, which asks before it changes anything. You can also build Callwake from a checkout with Rust 1.91 or newer.</p>
     <div class="ways">
       <div class="way">
-        <h3>Get the source<small>Git</small></h3>
-        <pre id="i1">git clone https://github.com/fxmacaco/callwake.git
-cd callwake</pre>
-        <button type="button" data-copy="i1" aria-label="Copy the Git commands">Copy</button>
+        <h3>Windows<small>PowerShell</small></h3>
+        <pre id="i1">irm https://raw.githubusercontent.com/fxmacaco/callwake/main/install.ps1 | iex</pre>
+        <button type="button" data-copy="i1" aria-label="Copy the command for Windows">Copy</button>
       </div>
       <div class="way">
-        <h3>Build and install<small>Cargo</small></h3>
-        <pre id="i2">cargo install --path . --locked</pre>
-        <button type="button" data-copy="i2" aria-label="Copy the Cargo command">Copy</button>
+        <h3>macOS and Linux<small>Shell</small></h3>
+        <pre id="i2">curl -fsSL https://raw.githubusercontent.com/fxmacaco/callwake/main/install.sh | sh</pre>
+        <button type="button" data-copy="i2" aria-label="Copy the command for macOS and Linux">Copy</button>
       </div>
       <div class="way">
-        <h3>See what it found<small>In your project</small></h3>
-        <pre id="i3">callwake doctor</pre>
-        <button type="button" data-copy="i3" aria-label="Copy the doctor command">Copy</button>
+        <h3>From source<small>Git and Cargo</small></h3>
+        <pre id="i3">git clone https://github.com/fxmacaco/callwake.git
+cd callwake
+cargo install --path . --locked</pre>
+        <button type="button" data-copy="i3" aria-label="Copy the commands to build Callwake">Copy</button>
       </div>
     </div>
-    <p class="note">To update Callwake, update the checkout and run the same Cargo command again.</p>
+    <p class="note"><code>callwake doctor</code> shows what was found, and <code>callwake update</code> installs new versions. After building from source, update the checkout and run the Cargo command again.</p>
   </div>
 </section>
 

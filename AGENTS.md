@@ -2,14 +2,14 @@
 
 Instructions for coding agents and contributors working **on** this repository. To learn how to **use** Callwake in another project, read [skills/callwake/SKILL.md](skills/callwake/SKILL.md).
 
-Callwake is one Rust binary that keeps language servers running between calls. It contains a CLI, a background daemon, an MCP stdio server with nine tools (`check`, `impact`, `context`, `outline`, `rename`, `delete`, `tests`, `review`, `unused`) for its twelve commands and a local dashboard. [ARCHITECTURE.md](ARCHITECTURE.md) explains how they work together.
+Callwake is one Rust binary that keeps language servers running between calls. It contains a CLI, a background daemon, an MCP stdio server with nine tools (`check`, `impact`, `context`, `outline`, `rename`, `delete`, `tests`, `review`, `unused`) for its fourteen commands and a local dashboard. [ARCHITECTURE.md](ARCHITECTURE.md) explains how they work together.
 
 ## Repo map
 
 | Path | Contents |
 | --- | --- |
 | `src/main.rs`, `src/cli.rs` | Entry point, command line, `doctor`, exit codes |
-| `src/tools/` | The twelve commands that are tools, and `hook`: path confinement, requests, text and JSON output. `dependents.rs` finds files by their imports, `edits.rs` changes code and takes it back, `changes.rs` asks git what has changed, and `guard.rs` decides whether an agent may finish |
+| `src/tools/` | The fourteen commands that are tools, and `hook`: path confinement, requests, text and JSON output. `dependents.rs` finds files by their imports, `edits.rs` changes code and takes it back, `undo.rs` does so later, `imports.rs` corrects imports, `leftovers.rs` finds unused files and libraries, `map.rs` describes a project, `several.rs` answers for several names, `changes.rs` asks git what has changed, `guard.rs` decides whether an agent may finish, and `before.rs` answers before it reads or edits |
 | `src/mcp/stdio.rs` | MCP JSON-RPC loop and tool schema |
 | `src/daemon/client.rs` | Connects to the daemon and starts it on demand |
 | `src/daemon/server/` | The daemon: lifecycle, connections, RPC handlers, session pool, checks of Rust (`compile.rs`) |
@@ -21,13 +21,13 @@ Callwake is one Rust binary that keeps language servers running between calls. I
 | `src/daemon/files.rs` | Reading files of a workspace, with a size limit |
 | `src/daemon/sync.rs`, `src/daemon/listing.rs` | Open documents, file watching, and the files in watched directories |
 | `src/ipc/` | Framing and handshake, Unix sockets (`unix.rs`), Windows named pipes and file watching (`windows.rs`), process trees (`processes.rs`) |
-| `src/lsp/` | LSP client, diagnostics store, readiness, status of results (`verdict.rs`), symbol lookup (`fuzzy.rs`), what is special about `jdtls` (`java.rs`) and `clangd` (`clangd.rs`) |
+| `src/lsp/` | LSP client, diagnostics store, readiness, status of results (`verdict.rs`), symbol lookup (`fuzzy.rs`), and what is special about the servers for Java, Kotlin, C#, Python, C and C++ (`java.rs`, `kotlin.rs`, `csharp.rs`, `python.rs`, `clangd.rs`) |
 | `src/stats/`, `src/ui/`, `src/bench/` | Local statistics, dashboard, `callwake bench` |
 | `src/setup.rs`, `src/install/`, `src/update.rs` | `callwake setup` with the archives of `clangd` and `jdtls`, MCP client setup, self-update |
 | `src/error.rs` | `CallwakeError` and `DaemonError` |
 | `tests/` | End-to-end suites; `tests/support/` contains a scripted language server. `security.rs` and `repository_policy.rs` prove `docs/SECURITY.md` |
 | `bench/video/` | Measures and draws the animated comparison in the README |
-| `docs/` | User documentation: configuration, security model, benchmarks |
+| `docs/` | User documentation: configuration, security model, benchmarks, and how answers are compared with those of compilers (`TESTING.md`) |
 | `scripts/` | `truth-harness.mjs`, `bench-v070.mjs` and `verify-gopls.mjs`, for Node.js without packages |
 | `build.rs` | Embeds `assets/callwake.ico` into Windows binaries |
 
@@ -42,6 +42,9 @@ cargo test --all-targets
 cargo test --lib fuzzy                       # one module
 cargo test --test phase2_sessions_and_ipc    # one suite
 node scripts/truth-harness.mjs               # compares check and hook with cargo, tsc and pyright
+node scripts/truth-harness.mjs --only go,java,cpp     # with go, Gradle, and clang++ or g++
+node scripts/truth-harness.mjs --only csharp,kotlin   # with dotnet and Gradle, if their servers are on the PATH
+node scripts/verify-gopls.mjs                # check, impact and outline with the real gopls
 cargo deny check                             # needs: cargo install cargo-deny --locked
 cargo audit --deny warnings                  # needs: cargo install cargo-audit --locked
 cargo package --list --allow-dirty           # files that go into the crate
@@ -100,9 +103,9 @@ Do not break these without discussing it in an issue first.
 - [ ] One concern, with a [Conventional Commits](https://www.conventionalcommits.org/) message in English
 - [ ] `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test --all-targets` pass
 - [ ] Tests cover the new behavior or the fixed bug
-- [ ] `scripts/truth-harness.mjs` finds no false clean if diagnostics or synchronization changed
+- [ ] `scripts/truth-harness.mjs` finds no false clean in the languages concerned if diagnostics or synchronization changed, and has a case for a corrected mistake ([docs/TESTING.md](docs/TESTING.md))
 - [ ] Platform-specific code is linted for the other platforms
 - [ ] `CHANGELOG.md` has an entry under `[Unreleased]` if users notice the change
-- [ ] `README.md`, `docs/` and `skills/callwake/SKILL.md` match changed flags or output
+- [ ] `README.md`, `ARCHITECTURE.md`, `docs/`, `llms.txt` with its copy in `site/`, `site/index.html` and `skills/callwake/SKILL.md` match changed flags or output
 - [ ] New versions of `clangd` and `jdtls` in `src/setup.rs` come with the checksums that their makers publish
 - [ ] Numbers in documentation come from a command you ran

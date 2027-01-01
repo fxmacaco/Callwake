@@ -20,8 +20,8 @@ pub fn managed_rules_block() -> String {
 Prefer `callwake` MCP tools over whole-project type-checks between edits and over broad text searches:\n\
 - Use `check` after edits. Only `status: complete` without errors means clean, and only for the scope it names. Otherwise repeat it, or run the project's own checker.\n\
 - Use `impact` before changing a symbol, and `review` before a commit.\n\
-- Use `context` to get the code and type of a symbol, and `outline` before reading a large file.\n\
-- Use `rename` to rename a symbol or move a file, and `delete` to remove unused code.\n\
+- Use `context` to get the code and type of symbols, and `outline` before reading a large file, or with a directory for a map of the project.\n\
+- Use `rename` to rename a symbol or move a file, `delete` to remove unused code, and `check` with `fix` to correct imports.\n\
 - Use `tests` to run only the tests that depend on changed files.\n\
 {RULES_END_MARKER}"
     )

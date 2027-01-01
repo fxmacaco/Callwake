@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::lsp::diagnostics::{DiagnosticSeverity, DiagnosticsSummary};
 use crate::lsp::verdict::{CheckStatus, Verdict};
 use crate::stats::{detect_client, record_for_client};
+use crate::tools::before::KnownErrors;
 use crate::tools::check::{
     describe_errors_elsewhere, execute_check_on, failed_check, resolve_check_target_from,
     short_reason, single_line,
@@ -30,7 +31,14 @@ pub(crate) struct HookReport {
 /// followed by its errors. A hook that says nothing cannot be told from one that did not work, so
 /// it also says so if there is no answer within `max_wait`.
 pub async fn execute_hook(file: &Path, max_wait: Duration) -> Result<CheckStatus> {
-    let report = check_edited_file(&std::env::current_dir()?, file, max_wait, None).await;
+    let report = check_edited_file(
+        &std::env::current_dir()?,
+        file,
+        max_wait,
+        None,
+        &KnownErrors::default(),
+    )
+    .await;
     let mut stdout = io::stdout().lock();
     stdout.write_all(report.text.as_bytes())?;
     stdout.flush()?;
@@ -38,18 +46,19 @@ pub async fn execute_hook(file: &Path, max_wait: Duration) -> Result<CheckStatus
 }
 
 /// Checks `file` with `dir` as the current directory, and records the call for `client`, which is
-/// detected if it is not known.
+/// detected if it is not known. Errors that are `known` are only counted.
 pub(crate) async fn check_edited_file(
     dir: &Path,
     file: &Path,
     max_wait: Duration,
     client: Option<&str>,
+    known: &KnownErrors,
 ) -> HookReport {
     let logger = FileLogger::new(default_log_dir());
     let backend = ToolBackend::cli();
     let started = Instant::now();
     let check = async { execute_check_on(&backend, &resolve_check_target_from(dir, file)?).await };
-    let summary = match timeout(max_wait, check).await {
+    let mut summary = match timeout(max_wait, check).await {
         Ok(Ok(summary)) => summary,
         Err(_) => {
             let seconds = max_wait.as_secs();
@@ -70,7 +79,8 @@ pub(crate) async fn check_edited_file(
 
     let canonical = confine_to_workspace_of(dir, file)
         .map_or_else(|_| file.to_path_buf(), |(canonical, _)| canonical);
-    let text = format_hook_report(&summary, &canonical, Some(dir));
+    let old = known.take_from(&mut summary.diagnostics);
+    let text = format_hook_report(&summary, old, &canonical, Some(dir));
     if summary.status != CheckStatus::Unavailable {
         record_for_client(
             "hook",
@@ -87,8 +97,14 @@ pub(crate) async fn check_edited_file(
     }
 }
 
-/// Formats the status of the check of `file`, followed by the errors that were found.
-pub fn format_hook_report(summary: &DiagnosticsSummary, file: &Path, cwd: Option<&Path>) -> String {
+/// Formats the status of the check of `file`, followed by the errors that were found. There are `old`
+/// ones more, which were there before the edit.
+pub fn format_hook_report(
+    summary: &DiagnosticsSummary,
+    old: usize,
+    file: &Path,
+    cwd: Option<&Path>,
+) -> String {
     let errors: Vec<_> = summary
         .diagnostics
         .iter()
@@ -100,12 +116,13 @@ pub fn format_hook_report(summary: &DiagnosticsSummary, file: &Path, cwd: Option
     } else {
         ""
     };
+    let new = if old > 0 { "new " } else { "" };
     let found = match errors.len() {
-        0 if summary.is_complete() => format!("no errors in {display}"),
+        0 if summary.is_complete() => format!("no {new}errors in {display}"),
         0 if summary.status == CheckStatus::Unavailable => format!("{display} was not checked"),
         0 => format!("no verdict on {display}"),
-        1 => format!("{more}1 error in {display}"),
-        count => format!("{more}{count} errors in {display}"),
+        1 => format!("{more}1 {new}error in {display}"),
+        count => format!("{more}{count} {new}errors in {display}"),
     };
     let mut out = format!("[callwake] {}: {found}", summary.status.label());
     // Everything but `unavailable` covers the file, and nothing covers more than that.
@@ -128,6 +145,9 @@ pub fn format_hook_report(summary: &DiagnosticsSummary, file: &Path, cwd: Option
         let col = err.range.start.character + 1;
         let msg = single_line(&err.message);
         out.push_str(&format!("  L{line}:{col} {msg}\n"));
+    }
+    if old > 0 {
+        out.push_str(&format!("  {old} more, there before your edits\n"));
     }
     if let Some(elsewhere) = describe_errors_elsewhere(summary, cwd) {
         out.push_str(&format!("  {elsewhere}\n"));
@@ -166,6 +186,7 @@ mod tests {
         summary.set_verdict(verdict);
         format_hook_report(
             &summary,
+            0,
             Path::new("/repo/src/lib.rs"),
             Some(Path::new("/repo")),
         )
@@ -203,13 +224,19 @@ mod tests {
                 files_checked: 1,
                 files_total: 1,
                 package: Some("shop".to_string()),
+                files_excluded: 0,
             }),
             ..DiagnosticsSummary::default()
         };
         summary.set_verdict(Verdict::complete());
         assert_eq!(
-            format_hook_report(&summary, Path::new("a.rs"), None),
+            format_hook_report(&summary, 0, Path::new("a.rs"), None),
             "[callwake] complete: no errors in a.rs (only this file, compiled with package shop)\n"
+        );
+        assert_eq!(
+            format_hook_report(&summary, 2, Path::new("a.rs"), None),
+            "[callwake] complete: no new errors in a.rs (only this file, compiled with package \
+             shop)\n  2 more, there before your edits\n"
         );
     }
 
@@ -234,7 +261,7 @@ mod tests {
             ..DiagnosticsSummary::default()
         };
         summary.set_verdict(Verdict::partial("callers are broken"));
-        let text = format_hook_report(&summary, Path::new("/repo/src/a.rs"), None);
+        let text = format_hook_report(&summary, 0, Path::new("/repo/src/a.rs"), None);
         assert!(
             text.contains("1 error in other files, first [error]"),
             "{text}"

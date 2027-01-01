@@ -556,6 +556,7 @@ const REQUESTS: &[&str] = &[
     "lsp/impact",
     "lsp/context",
     "lsp/move",
+    "lsp/imports",
     "lsp/warm",
 ];
 
@@ -566,7 +567,8 @@ fn requests_have_to_name_their_workspace() {
     for file in [&inside, &workspace.root().join("linked").join("secret.ts")] {
         for method in REQUESTS {
             for root in [Value::Null, json!(""), json!(7)] {
-                let mut params = json!({ "file": file, "symbol": "sentinel", "to": file });
+                let mut params =
+                    json!({ "file": file, "symbol": "sentinel", "to": file, "step": "unused" });
                 if !root.is_null() {
                     params["workspace_root"] = root;
                 }
@@ -598,6 +600,7 @@ fn links_out_of_the_workspace_are_rejected() {
                 "file": file,
                 "symbol": "sentinel",
                 "to": file,
+                "step": "missing",
                 "workspace_root": workspace.root()
             });
             if *method == "lsp/warm" {
@@ -639,6 +642,7 @@ fn links_out_of_the_workspace_are_rejected() {
         &["context", "linked/secret.ts", "sentinel"],
         &["hook", "--file", "linked/secret.ts"],
         &["check", "linked"],
+        &["check", "linked/secret.ts", "--fix"],
         &["callers", "linked/secret.ts", "sentinel"],
         &["delete", "linked/secret.ts", "sentinel"],
         &["move", "linked/secret.ts", "own.ts"],
@@ -726,6 +730,8 @@ fn network_and_device_paths_are_never_opened() {
         for args in [
             ["check", &path].as_slice(),
             &["outline", &path],
+            &["map", &path],
+            &["check", &path, "--fix"],
             &["hook", "--file", &path],
         ] {
             let output = cli.run(args);
@@ -738,6 +744,18 @@ fn network_and_device_paths_are_never_opened() {
         hook.env("CLAUDE_PROJECT_DIR", workspace.root());
         let context = context_of(&run_claude_hook(hook, &edit_of(Path::new(&path))));
         assert!(!pipe.was_opened(), "{path} was opened: {context}");
+        for tool in ["Read", "Edit"] {
+            let mut hook = cli.command(&["hook", "--claude"]);
+            hook.env("CLAUDE_PROJECT_DIR", workspace.root());
+            let event = json!({
+                "session_id": "pipes",
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "tool_input": { "file_path": path }
+            });
+            let output = run_claude_hook(hook, &event.to_string());
+            assert!(!pipe.was_opened(), "{path} was opened: {output:?}");
+        }
         assert!(
             context.contains("it is outside of the project"),
             "{context}"

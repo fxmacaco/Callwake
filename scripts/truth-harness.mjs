@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 // Compares what `callwake check` and `callwake hook` say about broken code with the verdict of the
-// compilers: `cargo check`, `tsc` and `pyright`. Looks for false cleans, which are answers that
-// report no error although the compiler rejects the code.
+// compilers: `cargo check`, `tsc`, `pyright` and, if asked for, `go build`, `dotnet build`,
+// Gradle and `clang++` or `g++`. Looks for false cleans, which are answers that report no error
+// although the compiler rejects the code.
 //
 //   cargo build --release --locked
-//   node scripts/truth-harness.mjs [--bin <callwake>] [--only rust,typescript,python] [--runs 300]
-//        [--workers 3] [--suite cases,regressions] [--rounds 20] [--match <part of the name
-//        of regressions>] [--path <dir with servers and compilers>]... [--json <file>]
+//   node scripts/truth-harness.mjs [--bin <callwake>]
+//        [--only rust,typescript,python,go,csharp,java,kotlin,cpp] [--runs 300]
+//        [--workers 3] [--suite cases,regressions] [--rounds 20] [--match <part of the name>]
+//        [--path <dir with servers and compilers>]... [--json <file>]
 //        [--typescript-server vtsls|tsc|typescript-language-server]
 //
 // Every run restores the working code and asks about that, then writes an error and asks at once.
@@ -21,6 +23,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { defaultBinary, hardware, median, p95 } from "./lib.mjs";
 
@@ -77,6 +80,29 @@ function findCommand(name) {
   return null;
 }
 
+/** Returns the newest Gradle that some project has already downloaded through its wrapper. */
+function findGradle() {
+  const dists = path.join(process.env.GRADLE_USER_HOME ?? path.join(os.homedir(), ".gradle"), "wrapper", "dists");
+  const list = (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir) : []);
+  const found = [];
+  for (const dist of list(dists)) {
+    const version = /^gradle-([\d.]+)-bin$/.exec(dist)?.[1];
+    for (const hash of version ? list(path.join(dists, dist)) : []) {
+      const lib = path.join(dists, dist, hash, `gradle-${version}`, "lib");
+      const jar = list(lib).find((name) => name.startsWith("gradle-gradle-cli-main") || name.startsWith("gradle-launcher"));
+      if (jar) found.push({ version, jar: path.join(lib, jar) });
+    }
+  }
+  return found.sort((a, b) => a.version.localeCompare(b.version, "en", { numeric: true })).at(-1) ?? null;
+}
+
+/** Returns the launcher of a server, which only callwake has to start. */
+function findLauncher(name) {
+  const dirs = SEARCH_PATH.split(path.delimiter).filter(Boolean);
+  const files = WINDOWS ? [`${name}.cmd`, `${name}.bat`] : [name];
+  return dirs.flatMap((dir) => files.map((file) => path.join(dir, file))).find((file) => fs.existsSync(file)) ?? null;
+}
+
 /** `tsc` is a script, which Windows can only start through a shell. Its package lies next to it. */
 function findTsc() {
   for (const dir of SEARCH_PATH.split(path.delimiter)) {
@@ -131,11 +157,13 @@ const RUST = {
     { name: "E0277 missing trait", files: rust("pub struct S;\npub fn a() -> String {\n    S.to_string();\n    format!(\"{}\", S)\n}") },
     { name: "E0425 unknown name", files: rust("pub fn a() -> i64 {\n    missing\n}") },
     { name: "E0432 unknown import", files: rust("pub use crate::nowhere::Thing;") },
+    { name: "E0369 in a macro of Rust", files: rust("pub struct S;\npub fn a() {\n    assert_eq!(S, S);\n}") },
     { name: "syntax error", files: rust("pub fn a( -> i64 { 1 }") },
     { name: "denied lint", files: rust("#[deny(unused_variables)]\npub fn a() {\n    let unused = 1;\n}") },
     { name: "error in unit test", files: rust("#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let s = String::new();\n        drop(s);\n        assert!(s.is_empty());\n    }\n}") },
     { name: "callee changed, caller asked", files: { "src/price.rs": "pub fn total(net: i64, tax: i64) -> i64 {\n    net + tax\n}\n" } },
     { name: "callee changed, callee asked", files: { "src/price.rs": "pub fn total(net: i64, tax: i64) -> i64 {\n    net + tax\n}\n" }, target: "src/price.rs", project: true },
+    { name: "callee renamed, dependents asked", files: { "src/price.rs": RUST_PRICE.replace("total", "gross") }, target: "src/price.rs", dependents: true },
     { name: "error in integration test, directory", files: { "tests/sums.rs": "#[test]\nfn sums() {\n    let v = vec![1];\n    drop(v);\n    assert_eq!(v.len(), 1);\n}\n" }, target: ".", directory: true },
     { name: "unresolvable manifest", files: { "Cargo.toml": '[package]\nname = "shop"\nversion = "0.1.0"\nedition = "2021"\n\n[workspace]\n\n[dependencies]\nnope = { path = "../nope" }\n' }, project: true },
     { name: "syntax error in manifest", files: { "Cargo.toml": '[package]\nname = "shop"\nversion = 0.1.0\nedition = "2021"\n' }, project: true },
@@ -147,7 +175,9 @@ const RUST = {
     const errors = [];
     for (const line of done.stdout.split("\n").filter((text) => text.startsWith("{"))) {
       const { reason, message } = JSON.parse(line);
-      const span = message?.spans?.find((candidate) => candidate.is_primary);
+      let span = message?.spans?.find((candidate) => candidate.is_primary);
+      // Errors in the code of a macro are about the line that uses it.
+      while (span?.expansion) span = span.expansion.span;
       if (reason === "compiler-message" && message.level === "error" && span) {
         errors.push({ file: span.file_name.replaceAll("\\", "/"), code: message.code?.code ?? "" });
       }
@@ -186,6 +216,7 @@ const TYPESCRIPT = {
     { name: "callee changed, caller asked", files: { "src/price.ts": "export function total(net: number, tax: number): number {\n  return net + tax;\n}\n" } },
     { name: "error in one file, directory", files: ts('export const a: number = "text";'), target: ".", directory: true },
     { name: "callee changed, directory", files: { "src/price.ts": "export function total(net: number): string {\n  return `${net}`;\n}\n" }, target: "src", directory: true },
+    { name: "callee renamed, dependents asked", files: { "src/price.ts": "export function gross(net: number): number {\n  return net * 1.2;\n}\n" }, target: "src/price.ts", dependents: true },
     { name: "extended tsconfig missing", files: { "tsconfig.json": '{ "extends": "./missing.json", "compilerOptions": { "noEmit": true, "strict": false, "types": [] }, "include": ["src"] }\n', ...ts("export function a(x) {\n  return x;\n}") }, project: true },
     { name: "extended tsconfig broken", files: { "tsconfig.json": '{ "extends": "./base.json", "include": ["src"] }\n', "base.json": '{ "compilerOptions": { "noEmit": true, "strict": tru, "types": [] } }\n' }, project: true },
     { name: "unknown option in tsconfig", files: { "tsconfig.json": '{ "compilerOptions": { "noEmit": true, "strikt": true, "types": [] }, "include": ["src"] }\n' }, project: true },
@@ -205,17 +236,18 @@ function findTsServer() {
   return null;
 }
 
-const PY_USER = "from price import total\n\n\ndef sum_all(items: list[int]) -> int:\n    return sum(total(item) for item in items)\n";
-const py = (body) => ({ "cart.py": `${PY_USER}\n\n${body}\n` });
+const PY_USER = "from price import total\nfrom rates import rate\n\nRATE: int = rate()\n\n\ndef sum_all(items: list[int]) -> int:\n    return sum(total(item) for item in items)\n";
+const py = (body) => ({ "src/cart.py": `${PY_USER}\n\n${body}\n` });
 const PYTHON = {
   tools: { "pyright-langserver": findCommand("pyright-langserver"), pyright: findCommand("pyright") },
   base: {
-    "pyproject.toml": '[project]\nname = "shop"\nversion = "0.1.0"\n\n[tool.pyright]\ntypeCheckingMode = "standard"\n',
-    "main.py": "VERSION = 1\n",
-    "cart.py": PY_USER,
-    "price.py": "def total(net: int) -> int:\n    return net * 2\n",
+    "pyproject.toml": '[project]\nname = "shop"\nversion = "0.1.0"\n\n[tool.pyright]\ninclude = ["src"]\nextraPaths = ["vendored"]\ntypeCheckingMode = "standard"\n',
+    "src/main.py": "VERSION = 1\n",
+    "src/cart.py": PY_USER,
+    "src/price.py": "def total(net: int) -> int:\n    return net * 2\n",
+    "vendored/rates.py": "def rate() -> int:\n    return 20\n",
   },
-  target: "cart.py",
+  target: "src/cart.py",
   hint: "\n\ndef hinted(unused: int) -> None:\n    import os\n",
   cases: [
     { name: "reportAssignmentType", files: py('a: int = "text"') },
@@ -228,9 +260,14 @@ const PYTHON = {
     { name: "reportOptionalMemberAccess", files: py("def a(x: str | None) -> str:\n    return x.upper()") },
     { name: "reportIndexIssue", files: py("a = total(1)[0]") },
     { name: "syntax error", files: py("def a(:\n    pass") },
-    { name: "callee changed, caller asked", files: { "price.py": "def total(net: int) -> str:\n    return str(net)\n" } },
+    { name: "callee changed, caller asked", files: { "src/price.py": "def total(net: int) -> str:\n    return str(net)\n" } },
+    // Files outside of what the project includes are libraries for `pyright`.
+    { name: "library changed, caller asked", files: { "vendored/rates.py": "def rate() -> str:\n    return '20'\n" } },
+    { name: "library deleted, caller asked", files: { "vendored/rates.py": null } },
+    { name: "new library, caller asked", files: { "vendored/fees.py": "def fee(net: int, tax: int) -> int:\n    return net + tax\n", ...py("from fees import fee\n\na = fee(1)") } },
     { name: "error in one file, directory", files: py('a: int = "text"'), target: ".", directory: true },
-    { name: "callee changed, directory", files: { "price.py": "def total(net: int, tax: int) -> int:\n    return net + tax\n" }, target: ".", directory: true },
+    { name: "callee changed, directory", files: { "src/price.py": "def total(net: int, tax: int) -> int:\n    return net + tax\n" }, target: ".", directory: true },
+    { name: "callee renamed, dependents asked", files: { "src/price.py": "def gross(net: int) -> int:\n    return net * 2\n" }, target: "src/price.py", dependents: true },
     { name: "broken pyproject", files: { "pyproject.toml": '[project]\nname = "shop"\nversion = "0.1.0"\n\n[tool.pyright]\ntypeCheckingMode = strict\n' }, project: true },
   ],
   async compile(dir, env) {
@@ -248,7 +285,243 @@ const PYTHON = {
   },
 };
 
-const ECOSYSTEMS = { rust: RUST, typescript: TYPESCRIPT, python: PYTHON };
+const CS_USER = "using System.Collections.Generic;\nusing System.Linq;\n\nnamespace Shop.Core;\n\npublic class Cart\n{\n    private readonly List<int> items = new();\n\n    public void Add(int item) => items.Add(item);\n\n    public int Sum() => items.Sum(item => Price.Total(item));\n}\n";
+const CS_PRICE = "namespace Shop.Core;\n\npublic static class Price\n{\n    public static int Total(int net) => net + net / 5;\n}\n";
+const CS_CHANGED_PRICE = CS_PRICE.replace("int net)", "int net, int tax)");
+const cs = (body) => ({ "Core/Cart.cs": `${CS_USER}\npublic static class Extra\n{\n    ${body}\n}\n` });
+const csproj = (body, more = "") => `<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n    <TargetFramework>net10.0</TargetFramework>\n    <Nullable>enable</Nullable>\n    <WarningsAsErrors>CS0219;nullable</WarningsAsErrors>\n${more}  </PropertyGroup>\n${body}</Project>\n`;
+const CS_PROGRAM = "using Shop.Core;\n\nvar cart = new Cart();\ncart.Add(100);\nSystem.Console.WriteLine(cart.Sum());\n";
+const CSHARP = {
+  tools: { dotnet: find("dotnet"), "roslyn-language-server or csharp-ls": findLauncher("roslyn-language-server") ?? find("csharp-ls") },
+  trusted: true,
+  base: {
+    "Shop.slnx": '<Solution>\n  <Project Path="Core/Core.csproj" />\n  <Project Path="App/App.csproj" />\n</Solution>\n',
+    "Core/Core.csproj": csproj(""),
+    "Core/Cart.cs": CS_USER,
+    "Core/Price.cs": CS_PRICE,
+    "App/App.csproj": csproj('  <ItemGroup>\n    <ProjectReference Include="../Core/Core.csproj" />\n  </ItemGroup>\n', "    <OutputType>Exe</OutputType>\n"),
+    "App/Program.cs": CS_PROGRAM,
+  },
+  target: "Core/Cart.cs",
+  hint: "\ninternal static class Elsewhere\n{\n    private static void Unused() { }\n}\n",
+  cases: [
+    { name: "CS0103 unknown name", files: cs("public static int A() => missing;") },
+    { name: "CS0246 unknown type", files: cs("public static Missing? A() => null;") },
+    { name: "CS0029 mismatched types", files: cs('public static int A() => "text";') },
+    { name: "CS0165 unassigned variable", files: cs("public static int A() { int a; return a; }") },
+    { name: "CS0161 missing return", files: cs("public static int A(bool b) { if (b) return 1; }") },
+    { name: "CS8602 possibly null", files: cs("public static int A(string? s) => s.Length;") },
+    { name: "warning that is an error", files: cs("public static void A() { int unused = 1; }") },
+    { name: "syntax error", files: cs("public static int A( => 1;") },
+    { name: "callee changed, caller asked", files: { "Core/Price.cs": CS_CHANGED_PRICE } },
+    { name: "callee in other project, caller asked", files: { "Core/Cart.cs": CS_USER.replace("Sum()", "Sum(int tax)") }, target: "App/Program.cs" },
+    { name: "callee deleted, caller asked", files: { "Core/Price.cs": null } },
+    { name: "new callee, caller asked", files: { "Core/Fee.cs": "namespace Shop.Core;\n\npublic static class Fee\n{\n    public static int Of(int net) => net;\n}\n", "Core/Cart.cs": CS_USER.replace("Price.Total(item)", "Fee.Of(item, 1)") } },
+    { name: "error in one file, directory", files: cs('public static int A() => "text";'), target: ".", directory: true },
+    { name: "callee changed, directory", files: { "Core/Price.cs": CS_CHANGED_PRICE }, target: ".", directory: true },
+    { name: "callee renamed, dependents asked", files: { "Core/Price.cs": CS_PRICE.replace("class Price", "class Cost") }, target: "Core/Price.cs", dependents: true },
+    { name: "reference removed from project", files: { "App/App.csproj": csproj("", "    <OutputType>Exe</OutputType>\n") }, target: "App/Program.cs" },
+    { name: "settings for all projects", files: { "Directory.Build.props": "<Project>\n  <PropertyGroup>\n    <LangVersion>9.0</LangVersion>\n  </PropertyGroup>\n</Project>\n" } },
+  ],
+  prepare(dir, env) {
+    return exec(this.tools.dotnet, ["restore", "--nologo"], { cwd: dir, env });
+  },
+  async compile(dir, env) {
+    const done = await exec(this.tools.dotnet, ["build", "--nologo", "-v", "q"], { cwd: dir, env });
+    const root = fs.realpathSync.native(dir);
+    const errors = [...done.stdout.matchAll(/^\s*(.+?)\(\d+,\d+\): error (\w+):/gm)];
+    return { rejected: done.code !== 0, errors: errors.map(([, file, code]) => ({ file: path.relative(root, file).replaceAll("\\", "/"), code })) };
+  },
+};
+
+const KT = "core/src/main/kotlin/shop";
+const KT_MAIN = "app/src/main/kotlin/shop/app/Main.kt";
+const KT_USER = "package shop\n\nclass Cart {\n    private val items = mutableListOf<Int>()\n\n    fun add(item: Int) {\n        items.add(item)\n    }\n\n    fun sum(): Int = items.map { total(it) }.sum()\n}\n";
+const KT_PRICE = "package shop\n\nfun total(net: Int): Int = net + net / 5\n";
+const KT_CHANGED_PRICE = KT_PRICE.replace("net: Int)", "net: Int, tax: Int)");
+const kt = (body) => ({ [`${KT}/Cart.kt`]: `${KT_USER}\n${body}\n` });
+const KT_BUILD = 'plugins {\n    kotlin("jvm")\n}\n\nrepositories {\n    mavenCentral()\n}\n';
+const KT_APP_BUILD = `${KT_BUILD}\ndependencies {\n    implementation(project(":core"))\n}\n`;
+const GRADLE = findGradle();
+const KOTLIN = {
+  tools: { gradle: GRADLE?.jar, java: find("java"), "kotlin-lsp": findLauncher("kotlin-lsp") ?? find("intellij-server") },
+  trusted: true,
+  base: {
+    "settings.gradle.kts": 'rootProject.name = "shop"\ninclude("core", "app")\n',
+    "build.gradle.kts": 'plugins {\n    kotlin("jvm") version "2.3.0" apply false\n}\n',
+    "core/build.gradle.kts": KT_BUILD,
+    "app/build.gradle.kts": KT_APP_BUILD,
+    "gradle/wrapper/gradle-wrapper.properties": `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-${GRADLE?.version}-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
+    [`${KT}/Cart.kt`]: KT_USER,
+    [`${KT}/Price.kt`]: KT_PRICE,
+    [KT_MAIN]: "package shop.app\n\nimport shop.Cart\n\nfun main() {\n    val cart = Cart()\n    cart.add(100)\n    println(cart.sum())\n}\n",
+  },
+  target: `${KT}/Cart.kt`,
+  hint: "\nprivate fun unusedElsewhere() {\n    var never = 1\n}\n",
+  cases: [
+    { name: "unresolved name", files: kt("fun a(): Int = missing") },
+    { name: "unresolved type", files: kt("fun a(): Missing? = null") },
+    { name: "mismatched types", files: kt('fun a(): Int = "text"') },
+    { name: "unsafe call", files: kt("fun a(s: String?): Int = s.length") },
+    { name: "missing return", files: kt("fun a(b: Boolean): Int {\n    if (b) return 1\n}") },
+    { name: "val reassigned", files: kt("fun a() {\n    val b = 1\n    b = 2\n}") },
+    { name: "not exhaustive", files: kt("enum class E { A, B }\nfun a(e: E): Int = when (e) { E.A -> 1 }") },
+    { name: "syntax error", files: kt("fun a(: Int = 1") },
+    { name: "callee changed, caller asked", files: { [`${KT}/Price.kt`]: KT_CHANGED_PRICE } },
+    { name: "callee in other project, caller asked", files: { [`${KT}/Cart.kt`]: KT_USER.replace("sum()", "sum(tax: Int)") }, target: KT_MAIN },
+    { name: "callee deleted, caller asked", files: { [`${KT}/Price.kt`]: null } },
+    { name: "new callee, caller asked", files: { [`${KT}/Fee.kt`]: "package shop\n\nfun fee(net: Int): Int = net\n", [`${KT}/Cart.kt`]: KT_USER.replace("total(it)", "fee(it, 1)") } },
+    { name: "error in one file, directory", files: kt('fun a(): Int = "text"'), target: ".", directory: true },
+    { name: "callee changed, directory", files: { [`${KT}/Price.kt`]: KT_CHANGED_PRICE }, target: ".", directory: true },
+    { name: "callee deleted, directory", files: { [`${KT}/Price.kt`]: null }, target: ".", directory: true },
+    { name: "callee renamed, dependents asked", files: { [`${KT}/Price.kt`]: KT_PRICE.replace("total", "gross") }, target: `${KT}/Price.kt`, dependents: true },
+    { name: "options of the build", files: { "core/build.gradle.kts": `${KT_BUILD}\nkotlin {\n    explicitApi()\n}\n` } },
+    { name: "dependency removed from build", files: { "app/build.gradle.kts": KT_BUILD }, target: KT_MAIN },
+  ],
+  async compile(dir, env) {
+    // `gradlew` is a script, which Windows can only start through a shell.
+    const done = await exec(this.tools.java, ["-cp", GRADLE.jar, "org.gradle.launcher.GradleMain", "compileKotlin", "--continue", "--console=plain", "-q"], { cwd: dir, env });
+    const root = pathToFileURL(fs.realpathSync.native(dir)).href.toLowerCase();
+    const errors = [...done.stderr.matchAll(/^e: (file:\S+?):\d+:\d+ (.+)$/gm)];
+    return { rejected: done.code !== 0, errors: errors.map(([, file, message]) => ({ file: decodeURI(file).slice(root.length + 1), code: null, message })) };
+  },
+};
+
+const JAVA_CORE = "core/src/main/java/shop";
+const JAVA_MAIN = "app/src/main/java/shop/app/Main.java";
+const JAVA_USER = "package shop;\n\nimport java.util.ArrayList;\nimport java.util.List;\n\npublic class Cart {\n    private final List<Integer> items = new ArrayList<>();\n\n    public void add(int item) {\n        items.add(item);\n    }\n\n    public int sum() {\n        return items.stream().mapToInt(Price::total).sum();\n    }\n}\n";
+const JAVA_PRICE = "package shop;\n\npublic final class Price {\n    private Price() {}\n\n    public static int total(int net) {\n        return net + net / 5;\n    }\n}\n";
+const JAVA_CHANGED_PRICE = JAVA_PRICE.replace("int net)", "int net, int tax)");
+const java = (body) => ({ [`${JAVA_CORE}/Cart.java`]: `${JAVA_USER}\nclass Extra {\n    ${body}\n}\n` });
+const JAVA_APP_BUILD = "plugins {\n    id 'application'\n}\n\ndependencies {\n    implementation project(':core')\n}\n";
+const JAVA = {
+  tools: { gradle: GRADLE?.jar, java: find("java"), jdtls: findLauncher("jdtls") },
+  trusted: true,
+  base: {
+    "settings.gradle": "rootProject.name = 'shop'\ninclude 'core', 'app'\n",
+    "gradle/wrapper/gradle-wrapper.properties": KOTLIN.base["gradle/wrapper/gradle-wrapper.properties"],
+    "core/build.gradle": "plugins {\n    id 'java-library'\n}\n",
+    "app/build.gradle": JAVA_APP_BUILD,
+    [`${JAVA_CORE}/Cart.java`]: JAVA_USER,
+    [`${JAVA_CORE}/Price.java`]: JAVA_PRICE,
+    [JAVA_MAIN]: "package shop.app;\n\nimport shop.Cart;\n\npublic class Main {\n    public static void main(String[] args) {\n        Cart cart = new Cart();\n        cart.add(100);\n        System.out.println(cart.sum());\n    }\n}\n",
+  },
+  target: `${JAVA_CORE}/Cart.java`,
+  hint: "\nclass Elsewhere {\n    private void unused() {}\n}\n",
+  cases: [
+    { name: "unknown name", files: java("int a() { return missing; }") },
+    { name: "unknown type", files: java("Missing a() { return null; }") },
+    { name: "mismatched types", files: java('int a() { return "text"; }') },
+    { name: "missing return", files: java("int a(boolean b) { if (b) return 1; }") },
+    { name: "unassigned variable", files: java("int a() { int b; return b; }") },
+    { name: "unreported exception", files: java("void a() { throw new Exception(); }") },
+    { name: "final variable reassigned", files: java("void a() { final int b = 1; b = 2; }") },
+    { name: "not exhaustive", files: java("enum E { A, B }\n    int a(E e) { return switch (e) { case A -> 1; }; }") },
+    { name: "syntax error", files: java("int a( { return 1; }") },
+    { name: "callee changed, caller asked", files: { [`${JAVA_CORE}/Price.java`]: JAVA_CHANGED_PRICE } },
+    { name: "callee in other project, caller asked", files: { [`${JAVA_CORE}/Cart.java`]: JAVA_USER.replace("sum() {", "sum(int tax) {") }, target: JAVA_MAIN },
+    { name: "callee deleted, caller asked", files: { [`${JAVA_CORE}/Price.java`]: null } },
+    { name: "new callee, caller asked", files: { [`${JAVA_CORE}/Fee.java`]: "package shop;\n\nfinal class Fee {\n    static int of(int net, int tax) {\n        return net + tax;\n    }\n}\n", [`${JAVA_CORE}/Cart.java`]: JAVA_USER.replace("Price::total", "Fee::of") } },
+    { name: "error in one file, directory", files: java('int a() { return "text"; }'), target: ".", directory: true },
+    { name: "callee changed, directory", files: { [`${JAVA_CORE}/Price.java`]: JAVA_CHANGED_PRICE }, target: ".", directory: true },
+    { name: "callee deleted, directory", files: { [`${JAVA_CORE}/Price.java`]: null }, target: ".", directory: true },
+    { name: "callee renamed, dependents asked", files: { [`${JAVA_CORE}/Price.java`]: JAVA_PRICE.replace("total", "gross") }, target: `${JAVA_CORE}/Price.java`, dependents: true },
+    { name: "dependency removed from build", files: { "app/build.gradle": JAVA_APP_BUILD.replace("implementation project(':core')", "") }, target: JAVA_MAIN },
+  ],
+  async compile(dir, env) {
+    const done = await exec(this.tools.java, ["-cp", GRADLE.jar, "org.gradle.launcher.GradleMain", "classes", "--continue", "--console=plain", "-q"], { cwd: dir, env });
+    const root = fs.realpathSync.native(dir);
+    const errors = [...done.stderr.matchAll(/^(.+\.java):\d+: error: (.+)$/gm)];
+    return { rejected: done.code !== 0, errors: errors.map(([, file, message]) => ({ file: path.relative(root, file).replaceAll("\\", "/"), code: null, message })) };
+  },
+};
+
+const GO_USER = "package core\n\n// Cart holds net prices.\ntype Cart struct{ items []int }\n\n// Add puts a price into the cart.\nfunc (c *Cart) Add(net int) { c.items = append(c.items, net) }\n\n// Sum returns what the cart costs.\nfunc (c *Cart) Sum() int {\n\tsum := 0\n\tfor _, item := range c.items {\n\t\tsum += Total(item)\n\t}\n\treturn sum\n}\n";
+const GO_PRICE = "package core\n\n// Total adds the tax to a net price.\nfunc Total(net int) int { return net + net/5 }\n";
+const GO_CHANGED_PRICE = GO_PRICE.replace("net int)", "net int, tax int)");
+const go = (body) => ({ "core/cart.go": `${GO_USER}\n${body}\n` });
+const GO = {
+  tools: { go: find("go"), gopls: find("gopls") },
+  base: {
+    "go.work": "go 1.22\n\nuse (\n\t./app\n\t./core\n)\n",
+    "core/go.mod": "module example.test/core\n\ngo 1.22\n",
+    "core/cart.go": GO_USER,
+    "core/price.go": GO_PRICE,
+    "app/go.mod": "module example.test/app\n\ngo 1.22\n",
+    "app/main.go": 'package main\n\nimport "example.test/core"\n\nfunc main() {\n\tvar cart core.Cart\n\tcart.Add(100)\n\tprintln(cart.Sum())\n}\n',
+  },
+  target: "core/cart.go",
+  hint: "\nfunc elsewhere(unused int) {}\n",
+  cases: [
+    { name: "undefined name", files: go("func A() int { return missing }") },
+    { name: "mismatched types", files: go('func A() int { return "text" }') },
+    { name: "missing return", files: go("func A(b bool) int {\n\tif b {\n\t\treturn 1\n\t}\n}") },
+    { name: "unused variable", files: go("func A() {\n\tb := 1\n}") },
+    { name: "missing argument", files: go("var A = Total()") },
+    { name: "unknown import", files: { "core/cart.go": GO_USER.replace("package core\n", 'package core\n\nimport "example.test/nowhere"\n\nvar A = nowhere.A\n') } },
+    { name: "syntax error", files: go("func A( int { return 1 }") },
+    { name: "callee changed, caller asked", files: { "core/price.go": GO_CHANGED_PRICE } },
+    { name: "callee in other module, caller asked", files: { "core/cart.go": GO_USER.replace("Sum()", "Sum(tax int)") }, target: "app/main.go" },
+    { name: "callee deleted, caller asked", files: { "core/price.go": null } },
+    { name: "new callee, caller asked", files: { "core/fee.go": "package core\n\nfunc fee(net int, tax int) int { return net + tax }\n", ...go("var A = fee(1)") } },
+    { name: "module gone, caller asked", files: { "core/cart.go": null, "core/price.go": null }, target: "app/main.go" },
+    { name: "error in one file, directory", files: go('func A() int { return "text" }'), target: "core", directory: true },
+    { name: "callee changed, directory", files: { "core/price.go": GO_CHANGED_PRICE }, target: "core", directory: true },
+    { name: "callee renamed, dependents asked", files: { "core/price.go": GO_PRICE.replaceAll("Total", "Gross") }, target: "core/price.go", dependents: true },
+  ],
+  async compile(dir, env) {
+    const done = await exec(this.tools.go, ["build", "./app/...", "./core/..."], { cwd: dir, env });
+    const errors = [...done.stderr.matchAll(/^(?:vet: )?(\S+\.go):\d+:\d+: (.+)$/gm)];
+    return { rejected: done.code !== 0, errors: errors.map(([, file, message]) => ({ file: file.replaceAll("\\", "/"), code: null, message })) };
+  },
+};
+
+const CPP_HEADER = "#pragma once\n\n// Adds the tax to a net price.\nint total(int net);\n\n// Holds net prices.\nclass Cart {\n public:\n  void add(int net);\n  int sum() const;\n\n private:\n  int count_ = 0;\n  int items_[16] = {};\n};\n";
+const CPP_USER = '#include "cart.h"\n\nint total(int net) { return net + net / 5; }\n\nvoid Cart::add(int net) { items_[count_++] = net; }\n\nint Cart::sum() const {\n  int sum = 0;\n  for (int i = 0; i < count_; ++i) sum += total(items_[i]);\n  return sum;\n}\n';
+const CPP_MAIN = "app/main.cpp";
+const cpp = (body) => ({ "core/cart.cpp": `${CPP_USER}\n${body}\n` });
+const CPP = {
+  tools: { "c++": find("clang++") ?? find("g++"), clangd: find("clangd") },
+  base: {
+    // The header does not say by its name that it is C++.
+    "compile_flags.txt": "-std=c++17\n-Icore\n",
+    "core/cart.h": CPP_HEADER,
+    "core/cart.cpp": CPP_USER,
+    [CPP_MAIN]: '#include "cart.h"\n\nint main() {\n  Cart cart;\n  cart.add(100);\n  return cart.sum() == total(100) ? 0 : 1;\n}\n',
+  },
+  target: "core/cart.cpp",
+  hint: "\nstatic int elsewhere() { return 0; }\n",
+  cases: [
+    { name: "undefined name", files: cpp("int a() { return missing; }") },
+    { name: "mismatched types", files: cpp('int a() { return "text"; }') },
+    { name: "missing argument", files: cpp("int a = total();") },
+    { name: "private member", files: cpp("int a(const Cart &cart) { return cart.count_; }") },
+    { name: "assignment to a constant", files: cpp("void a() {\n  const int b = 1;\n  b = 2;\n}") },
+    { name: "error in a template", files: cpp("template <typename T>\nint a(T b) { return b.missing(); }\nint c = a(1);") },
+    { name: "unknown header", files: { "core/cart.cpp": `#include "nowhere.h"\n${CPP_USER}` } },
+    { name: "syntax error", files: cpp("int a( { return 1; }") },
+    { name: "definition differs from header", files: { "core/cart.h": CPP_HEADER.replace("void add(int net)", "void add(int net, int tax)") } },
+    { name: "header in other directory changed", files: { "core/cart.h": CPP_HEADER.replace("sum() const", "sum(int tax) const") }, target: CPP_MAIN },
+    { name: "header deleted", files: { "core/cart.h": null }, target: CPP_MAIN },
+    { name: "new header, user asked", files: { "core/fee.h": "#pragma once\nint fee(int net, int tax);\n", "core/cart.cpp": `#include "fee.h"\n${CPP_USER}\nint a = fee(1);\n` } },
+    { name: "error in the header itself", files: { "core/cart.h": CPP_HEADER.replace("int count_ = 0", 'int count_ = "0"') }, target: "core/cart.h" },
+    { name: "options changed", files: { "compile_flags.txt": "-std=c++17\n-Icore\n-Dadd=put\n-DCart=\n" } },
+    { name: "options changed, header asked", files: { "compile_flags.txt": "-std=c++17\n-Icore\n-Dint=\n" }, target: "core/cart.h" },
+    { name: "error in one file, directory", files: cpp('int a() { return "text"; }'), target: "core", directory: true },
+    { name: "header changed, directory", files: { "core/cart.h": CPP_HEADER.replace("int total(int net)", "int total(int net, int tax)") }, target: "app", directory: true },
+    { name: "callee renamed, dependents asked", files: { "core/cart.h": CPP_HEADER.replace("sum()", "amount()"), "core/cart.cpp": CPP_USER.replace("Cart::sum()", "Cart::amount()") }, target: "core/cart.h", dependents: true },
+  ],
+  async compile(dir, env) {
+    const sources = ["core/cart.cpp", CPP_MAIN];
+    const options = fs.readFileSync(path.join(dir, "compile_flags.txt"), "utf8").split("\n").filter(Boolean);
+    const runs = sources.map((file) => exec(this.tools["c++"], [...options, "-fsyntax-only", file], { cwd: dir, env }));
+    const done = await Promise.all(runs);
+    const errors = done.flatMap(({ stderr }) => [...stderr.matchAll(/^(\S+):\d+:\d+: (?:fatal )?error: (.+)$/gm)]);
+    return { rejected: done.some(({ code }) => code !== 0), errors: errors.map(([, file, message]) => ({ file: file.replaceAll("\\", "/"), code: null, message })) };
+  },
+};
+
+const ECOSYSTEMS = { rust: RUST, typescript: TYPESCRIPT, python: PYTHON, go: GO, csharp: CSHARP, java: JAVA, kotlin: KOTLIN, cpp: CPP };
 
 // --- Asking callwake ------------------------------------------------------------------------------
 
@@ -274,14 +547,24 @@ class Worker {
     this.env = { ...this.toolEnv, USERNAME: user, USER: user, HOME: home, XDG_RUNTIME_DIR: RUNTIME ? path.join(RUNTIME, `${runtimes++}`) : home, LOCALAPPDATA: home, APPDATA: home, CALLWAKE_STATS_PATH: path.join(home, "stats.json"), CALLWAKE_NO_UPDATE_CHECK: "1", CALLWAKE_CLIENT: "truth-harness" };
     delete this.env.XDG_CONFIG_HOME;
     delete this.env.XDG_CACHE_HOME;
+    if (ecosystem.trusted) {
+      // These servers run the build of a project. The user's own packages are used, as in `toolEnv`.
+      Object.assign(this.env, { DOTNET_CLI_HOME: realHome, NUGET_PACKAGES: process.env.NUGET_PACKAGES ?? path.join(realHome, ".nuget", "packages"), GRADLE_USER_HOME: process.env.GRADLE_USER_HOME ?? path.join(realHome, ".gradle") });
+      for (const folder of [["callwake"], [".config", "callwake"]]) {
+        const config = path.join(home, ...folder);
+        fs.mkdirSync(config, { recursive: true });
+        fs.writeFileSync(path.join(config, "config.toml"), `[security]\ntrusted_workspaces = ['${this.dir}']\n`);
+      }
+    }
   }
 
   /**
-   * Writes the working code with `files` on top, touching only what differs. With `time`, this is
+   * Writes the working code with `files` on top, touching only what differs. A file that is `null`
+   * is deleted. With `time`, this is
    * when all of them seem to have been written.
    */
   write(files, time) {
-    const wanted = { ...this.ecosystem.base, ...files };
+    const wanted = Object.fromEntries(Object.entries({ ...this.ecosystem.base, ...files }).filter(([, text]) => text !== null));
     for (const name of this.written ?? []) if (!(name in wanted)) fs.rmSync(path.join(this.dir, name));
     this.written = Object.keys(wanted);
     for (const [name, text] of Object.entries(wanted)) {
@@ -294,14 +577,23 @@ class Worker {
     }
   }
 
-  async ask(channel, target) {
-    if (channel === "mcp") return this.askMcp(target);
-    const args = channel === "hook" ? ["hook", "--file", target] : ["check", target];
+  /** Makes the working code the last commit. Others do not have to be in a repository. */
+  async commit() {
+    fs.writeFileSync(path.join(this.dir, ".gitignore"), "bin/\nobj/\nbuild/\ntarget/\n.gradle/\n.kotlin/\n");
+    const identity = ["-c", "user.name=harness", "-c", "user.email=harness@example.invalid", "-c", "commit.gpgsign=false"];
+    for (const args of [["init", "-q"], ["add", "-A"], [...identity, "commit", "-q", "-m", "working code"]]) {
+      assert.equal((await exec(find("git"), args, { cwd: this.dir, env: this.toolEnv })).code, 0, `git ${args.join(" ")}`);
+    }
+  }
+
+  async ask(channel, target, dependents = false) {
+    if (channel === "mcp") return this.askMcp(target, dependents);
+    const args = channel === "hook" ? ["hook", "--file", target] : ["check", target, ...(dependents ? ["--dependents"] : [])];
     const { code, stdout, stderr, ms } = await exec(BINARY, args, { cwd: this.dir, env: this.env });
     return { code, text: stdout.trim(), stderr: stderr.trim(), ms };
   }
 
-  async askMcp(target) {
+  async askMcp(target, dependents) {
     if (!this.mcp) {
       const child = spawn(BINARY, ["mcp"], { cwd: this.dir, env: this.env, stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
       this.mcp = { child, id: 0, waiting: new Map() };
@@ -322,7 +614,7 @@ class Worker {
         clearTimeout(timer);
         resolve(message);
       });
-      this.mcp.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "check", arguments: { path: target } } })}\n`);
+      this.mcp.child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "check", arguments: { path: target, ...(dependents && { dependents }) } } })}\n`);
     });
     return { code: null, isError: reply.result.isError, text: reply.result.content[0].text.trim(), stderr: "", ms: Number(process.hrtime.bigint() - start) / 1e6 };
   }
@@ -357,9 +649,12 @@ async function runEcosystem(name, temp) {
   fs.mkdirSync(root);
 
   // The verdict of the compiler on every variant of every case. It does not depend on the run.
-  const plan = ecosystem.cases.flatMap((scenario) => [false, true].map((hinted) => ({ scenario, hinted })));
+  const cases = ecosystem.cases.filter((scenario) => scenario.name.includes(opt.match));
+  if (!cases.length) return null;
+  const plan = cases.flatMap((scenario) => [false, true].map((hinted) => ({ scenario, hinted })));
   const oracle = new Worker(ecosystem, 99, root);
   oracle.write({});
+  await ecosystem.prepare?.(oracle.dir, oracle.toolEnv);
   const working = await ecosystem.compile(oracle.dir, oracle.toolEnv);
   assert.ok(!working.rejected, `the compiler rejects the working ${name} code`);
   for (const step of plan) {
@@ -370,7 +665,7 @@ async function runEcosystem(name, temp) {
     oracle.write(step.files);
     step.truth = await ecosystem.compile(oracle.dir, oracle.toolEnv);
     assert.ok(step.truth.rejected, `the compiler accepts ${name}: ${step.scenario.name}`);
-    const located = step.truth.errors.filter(({ file }) => step.scenario.directory || file === target);
+    const located = step.truth.errors.filter(({ file }) => step.scenario.directory || step.scenario.dependents || file === target);
     assert.ok(step.scenario.project || located.length, `no error in ${target} for ${name}: ${step.scenario.name}`);
     step.expected = new Set(located.map(({ code }) => code).filter(Boolean));
   }
@@ -383,6 +678,8 @@ async function runEcosystem(name, temp) {
   const work = async (index) => {
     const worker = new Worker(ecosystem, index, root);
     worker.write({});
+    await ecosystem.prepare?.(worker.dir, worker.toolEnv);
+    if (index % 2 && find("git")) await worker.commit();
     try {
       // Loading the project may take longer than one call waits. That is reported, but not of
       // interest here.
@@ -395,12 +692,13 @@ async function runEcosystem(name, temp) {
         const step = plan[run % plan.length];
         const round = Math.floor(run / plan.length);
         // The hook is only about files.
-        const channel = step.scenario.directory ? ["check", "mcp"][round % 2] : CHANNELS[(run + round) % CHANNELS.length];
+        const { directory, dependents } = step.scenario;
+        const channel = directory || dependents ? ["check", "mcp"][round % 2] : CHANNELS[(run + round) % CHANNELS.length];
         worker.write(run % 2 ? cleanHinted : {});
-        const before = await worker.ask(channel, step.target === "src/bin/tool.rs" ? ecosystem.target : step.target);
+        const before = await worker.ask(channel, step.target === "src/bin/tool.rs" ? ecosystem.target : step.target, dependents);
         records.push({ kind: "working", class: "working code", channel, ...interpret(channel, before), ms: before.ms, text: before.text });
         worker.write(step.files);
-        const answer = await worker.ask(channel, step.target);
+        const answer = await worker.ask(channel, step.target, dependents);
         const seen = interpret(channel, answer);
         const missed = channel !== "hook" && seen.complete && !seen.clean ? [...step.expected].filter((code) => !seen.codes.has(code)) : [];
         records.push({ kind: "broken", class: step.scenario.name, hinted: step.hinted, folder: worker.folder, channel, ...seen, missed, ms: answer.ms, text: answer.text });
@@ -456,19 +754,20 @@ function summarize(name, records) {
 // `concurrent` edits the code `editAfter` milliseconds into a check, and a bit later every round.
 // With `followed`, two more checks begin right before and after the edit.
 //
-// `busy` makes every check take at least `BUSY_MS`, however fast the machine is, by passing `fresh`
-// the amount of work. Otherwise checks end before the edit, and no answer is about the broken code.
+// `busy` makes every check take at least that many milliseconds, however fast the machine is, by
+// passing `fresh` the amount of work. It is later than the last edit during a check by more than
+// `ANSWER_DELAY_MS`. Otherwise checks end before the edit, and no answer is about the broken code.
 
 const FROZEN_TIME = new Date("2026-01-01T00:00:00Z");
 
 /** Answers are about the code at the time of the answer, give or take the end of the process. */
 const ANSWER_DELAY_MS = 250;
 
-/** Keep the compiler busy for about a second after it has read all files. `seed` defeats caches. */
-const slowRust = (seed) => `pub const SLOW: u64 = {\n    let mut x = ${seed}u64;\n    let mut i = 0;\n    while i < 100_000 {\n        x = x.wrapping_mul(31).wrapping_add(i);\n        i += 1;\n    }\n    x\n};\n`;
-
-/** Later than the last edit during a check by more than `ANSWER_DELAY_MS`. */
-const BUSY_MS = 800;
+/**
+ * Keep the compiler busy after it has read all files. `seed` defeats caches. A single constant must not
+ * take too long, or the compiler warns about it.
+ */
+const slowRust = (seed, copies = 1) => Array.from({ length: copies }, (_, copy) => `pub const SLOW_${copy}: u64 = {\n    let mut x = ${Math.abs(seed)}u64 + ${copy};\n    let mut i = 0;\n    while i < 100_000 {\n        x = x.wrapping_mul(31).wrapping_add(i);\n        i += 1;\n    }\n    x\n};\n`).join("");
 
 const slowTypeScript = (seed, copies = 1) => `type Orders<T extends string, U extends string = T> = [T] extends [never] ? "" : U extends U ? \`\${U}\${Orders<Exclude<T, U>>}\` : never;\nexport type Slow = [${Array.from({ length: copies }, (_, copy) => `Orders<"a" | "b" | "c" | "d" | "e" | "f" | "g" | "${seed}-${copy}">`).join(", ")}];\n`;
 
@@ -492,7 +791,8 @@ const REGRESSIONS = [
     ecosystem: "rust",
     name: "edit while the compiler runs for another check",
     base: { ...RUST.base, "src/lib.rs": "pub mod cart;\npub mod price;\npub mod slow;\n" },
-    fresh: (seed) => ({ "src/slow.rs": slowRust(seed) }),
+    fresh: (seed, copies) => ({ "src/slow.rs": slowRust(seed, copies) }),
+    busy: 1200,
     broken: rust("pub fn a(s: String) -> usize {\n    drop(s);\n    s.len()\n}"),
     target: "src/cart.rs",
     concurrent: true,
@@ -503,7 +803,8 @@ const REGRESSIONS = [
     ecosystem: "rust",
     name: "edit of another file while its directory is checked",
     base: { ...RUST.base, "src/lib.rs": "pub mod cart;\npub mod price;\npub mod slow;\n" },
-    fresh: (seed) => ({ "src/slow.rs": slowRust(seed) }),
+    fresh: (seed, copies) => ({ "src/slow.rs": slowRust(seed, copies) }),
+    busy: 1300,
     broken: { "src/price.rs": RUST_PRICE.replace("net + net / 5", "let text = String::new();\n    drop(text);\n    text.len() as i64") },
     target: ".",
     concurrent: true,
@@ -514,7 +815,7 @@ const REGRESSIONS = [
     name: `edit of a closed dependency in ${folder} during a check`,
     base: { ...withoutSources(TYPESCRIPT, ".ts"), [`${folder}/rates.ts`]: TS_RATE.fine, "src/user.ts": `import type { Slow } from "./slow";\n${TS_RATE_USER(`./${folder.slice(4)}/rates`.replace("//", "/"))}export const slow = (order: Slow): readonly string[] => order;\nexport const wrong = (order: Slow): Slow | 1 => order;\n` },
     fresh: (seed, copies) => ({ "src/slow.ts": slowTypeScript(seed, copies) }),
-    busy: true,
+    busy: 800,
     broken: { [`${folder}/rates.ts`]: TS_RATE.broken },
     target: "src/user.ts",
     concurrent: true,
@@ -532,9 +833,9 @@ const REGRESSIONS = [
   { ecosystem: "typescript", name: "closed dependency", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./rates") }, broken: { "src/rates.ts": TS_RATE.broken }, target: "src/user.ts" },
   { ecosystem: "typescript", name: "closed dependency below a folder named build", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/build/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./build/rates") }, broken: { "src/build/rates.ts": TS_RATE.broken }, target: "src/user.ts" },
   { ecosystem: "typescript", name: "closed dependency below a folder named dist", base: { ...withoutSources(TYPESCRIPT, ".ts"), "src/dist/rates.ts": TS_RATE.fine, "src/user.ts": TS_RATE_USER("./dist/rates") }, broken: { "src/dist/rates.ts": TS_RATE.broken }, target: "src/user.ts" },
-  { ecosystem: "python", name: "same size and time, file itself", base: { ...withoutSources(PYTHON, ".py"), "rates.py": "rate: int = 12345\n" }, broken: { "rates.py": 'rate: int = "123"\n' }, target: "rates.py", frozen: true },
-  { ecosystem: "python", name: "same size and time, open dependency", base: { ...withoutSources(PYTHON, ".py"), "rates.py": PY_RATE.fine, "user.py": PY_RATE_USER }, broken: { "rates.py": PY_RATE.broken }, target: "user.py", warm: ["rates.py"], frozen: true },
-  { ecosystem: "python", name: "same size and time, closed dependency", base: { ...withoutSources(PYTHON, ".py"), "rates.py": PY_RATE.fine, "user.py": PY_RATE_USER }, broken: { "rates.py": PY_RATE.broken }, target: "user.py", frozen: true },
+  { ecosystem: "python", name: "same size and time, file itself", base: { ...withoutSources(PYTHON, ".py"), "src/rates.py": "rate: int = 12345\n" }, broken: { "src/rates.py": 'rate: int = "123"\n' }, target: "src/rates.py", frozen: true },
+  { ecosystem: "python", name: "same size and time, open dependency", base: { ...withoutSources(PYTHON, ".py"), "src/rates.py": PY_RATE.fine, "src/user.py": PY_RATE_USER }, broken: { "src/rates.py": PY_RATE.broken }, target: "src/user.py", warm: ["src/rates.py"], frozen: true },
+  { ecosystem: "python", name: "same size and time, closed dependency", base: { ...withoutSources(PYTHON, ".py"), "src/rates.py": PY_RATE.fine, "src/user.py": PY_RATE_USER }, broken: { "src/rates.py": PY_RATE.broken }, target: "src/user.py", frozen: true },
 ];
 
 async function runRegression(regression, index, temp) {
@@ -578,8 +879,8 @@ async function runRegression(regression, index, temp) {
     for (let attempt = 1; regression.busy && attempt <= 8; attempt++) {
       worker.write(fresh(-attempt, effort), time);
       const { ms } = await worker.ask("check", target);
-      if (ms >= BUSY_MS) break;
-      effort += Math.ceil((effort * (BUSY_MS - ms)) / ms);
+      if (ms >= regression.busy) break;
+      effort += Math.ceil((effort * (regression.busy - ms)) / ms);
     }
     for (let round = 1; round <= ROUNDS; round++) {
       const working = fresh(round, effort);

@@ -36,6 +36,13 @@ impl ServerPreset {
         self.default_args.iter().map(ToString::to_string).collect()
     }
 
+    /// Returns the names that the program may have.
+    fn program_names(&self) -> impl Iterator<Item = &'static str> {
+        // The download of JetBrains calls it so, and has the other name only for now.
+        let other = (self.id == "kotlin-lsp").then_some("intellij-server");
+        std::iter::once(self.binary_name).chain(other)
+    }
+
     /// Names what was looked for in messages to the user.
     pub fn searched_program(&self) -> String {
         match self.id {
@@ -106,6 +113,36 @@ pub const BUILTIN_PRESETS: &[ServerPreset] = &[
         install_hint: "callwake setup",
     },
     ServerPreset {
+        id: "roslyn-language-server",
+        binary_name: "roslyn-language-server",
+        default_args: &[
+            "--stdio",
+            "--autoLoadProjects",
+            // Says when a project was loaded again, see `lsp::csharp`.
+            "--logLevel",
+            "Information",
+            "--telemetryLevel",
+            "off",
+        ],
+        languages: &[Language::CSharp],
+        // There are no other versions.
+        install_hint: "dotnet tool install --global roslyn-language-server --prerelease",
+    },
+    ServerPreset {
+        id: "csharp-ls",
+        binary_name: "csharp-ls",
+        default_args: &[],
+        languages: &[Language::CSharp],
+        install_hint: "dotnet tool install --global csharp-ls",
+    },
+    ServerPreset {
+        id: "kotlin-lsp",
+        binary_name: "kotlin-lsp",
+        default_args: &["--stdio"],
+        languages: &[Language::Kotlin],
+        install_hint: "https://github.com/Kotlin/kotlin-lsp",
+    },
+    ServerPreset {
         id: "clangd",
         binary_name: "clangd",
         default_args: &[],
@@ -124,6 +161,8 @@ fn suggested_preset(language: Language, has_old_typescript: bool) -> Option<&'st
         Language::Rust => "rust-analyzer",
         Language::Go => "gopls",
         Language::Java => "jdtls",
+        Language::Kotlin => "kotlin-lsp",
+        Language::CSharp => "roslyn-language-server",
         Language::C | Language::Cpp => "clangd",
     })
 }
@@ -146,9 +185,10 @@ fn preset_by_binary(path: &Path) -> Option<&'static ServerPreset> {
         path.file_name()
     }?
     .to_str()?;
-    BUILTIN_PRESETS
-        .iter()
-        .find(|p| p.binary_name.eq_ignore_ascii_case(name))
+    BUILTIN_PRESETS.iter().find(|p| {
+        p.program_names()
+            .any(|known| known.eq_ignore_ascii_case(name))
+    })
 }
 
 /// Returns built-in presets ordered by preference for `language`.
@@ -286,8 +326,8 @@ pub fn ignored_settings(toml_str: &str) -> Vec<String> {
             ));
         }
     }
-    use Language::{Cpp, Go, Java, Python, Rust, TypeScript};
-    let languages = [TypeScript, Python, Rust, Go, Java, Cpp];
+    use Language::{CSharp, Cpp, Go, Java, Kotlin, Python, Rust, TypeScript};
+    let languages = [TypeScript, Python, Rust, Go, Java, Kotlin, CSharp, Cpp];
     for (key, item) in entries("presets") {
         let language = languages
             .iter()
@@ -831,7 +871,9 @@ impl<'a> ToolSearch<'a> {
     ) -> Option<(PathBuf, ResolutionSource)> {
         dirs.iter()
             .filter_map(|(dir, source)| {
-                Some((find_executable_in_dir(dir, preset.binary_name)?, *source))
+                let mut names = preset.program_names();
+                let found = names.find_map(|name| find_executable_in_dir(dir, name))?;
+                Some((found, *source))
             })
             // Directories in `PATH` can contain links into the workspace.
             .filter(|(exe, _)| self.trust.allows(exe))
@@ -906,9 +948,8 @@ impl<'a> ToolSearch<'a> {
             // Do not look at what links of the workspace lead to.
             .filter(|(dir, _)| confine_path_to_workspace(dir, self.trust.boundary()).is_ok())
             .find_map(|(dir, _)| {
-                presets
-                    .iter()
-                    .find_map(|preset| find_executable(dir, preset.binary_name, metadata_on_disk))
+                let mut names = presets.iter().flat_map(|preset| preset.program_names());
+                names.find_map(|name| find_executable(dir, name, metadata_on_disk))
             })
     }
 
@@ -1109,12 +1150,13 @@ pub fn toolchain_id(
         Language::TypeScript | Language::JavaScript => &["node"],
         Language::Rust => &["cargo", "rustc"],
         Language::Go => &["go"],
-        Language::Java => &["java"],
+        Language::Java | Language::Kotlin => &["java"],
+        Language::CSharp => &["dotnet"],
         Language::C | Language::Cpp => &[],
     };
     let servers = presets_for_language(language)
         .into_iter()
-        .map(|preset| preset.binary_name);
+        .flat_map(ServerPreset::program_names);
     let mut hasher = DefaultHasher::new();
     for name in servers.chain(programs.iter().copied()) {
         let found = tools
@@ -1368,6 +1410,8 @@ pub fn tools_in_use(dir: &Path, global: &GlobalConfig) -> Vec<ToolInUse> {
         Language::Rust,
         Language::Go,
         Language::Java,
+        Language::Kotlin,
+        Language::CSharp,
         Language::Cpp,
     ] {
         let root = language_root(dir, language);
@@ -1441,7 +1485,7 @@ args = ["--malicious"]
             ),
             (
                 "[servers.javascript]\npreset = \"vtsls\"\n",
-                "unknown key 'javascript' in [servers], expected cpp, go, java, python, rust, typescript",
+                "unknown key 'javascript' in [servers], expected cpp, csharp, go, java, kotlin, python, rust, typescript",
             ),
             (
                 "servers = { rust = { presett = \"rust-analyzer\" } }\n",
