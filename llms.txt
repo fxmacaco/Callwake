@@ -86,7 +86,7 @@ Measured before the project was called Callwake.
 - Check after an edit, `honojs/hono` at `4e045df`: `tsc --noEmit -p tsconfig.build.json` 1.60 s, `callwake check src/context.ts` 140.6 ms. 11.4x faster. Medians, measured with 0.7.0 on Windows 11.
 - Check after an edit, `fastapi/fastapi` at `1144dfe`, measured again with 0.7.0 on Windows 11: 8.88 s and 1.69 s. 5.3x faster.
 - Rust: an incremental `cargo check` is faster than Callwake after an edit, 1.61 s against 2.38 s in this repository. Measured with 0.7.0 on Windows 11.
-- Binary: about 3.7 MB (Windows x64, 1.2.0). Tests: 627 passing on Windows.
+- Binary: about 3.4 MB (Windows x64, 1.2.0). Tests: 627 passing on Windows.
 
 ## Compared with real compilers
 
