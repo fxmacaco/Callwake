@@ -610,7 +610,7 @@ If you built Callwake from a checkout, update the checkout and run `cargo instal
 
 `callwake update` downloads the latest GitHub release for your platform, verifies it against `SHA256SUMS.txt`, stops the daemon and replaces the binary. It needs `curl` and `tar`, which Windows, macOS and most Linux distributions include. Restart connected MCP clients afterwards so they load the new version. Binaries installed with Homebrew are left alone.
 
-On Windows the previous binary stays as `callwake.exe.old` until the next time Callwake starts.
+On Windows the previous binary stays as `callwake.exe.old` until the next time Callwake starts. If a program from before the update still runs it, such as the MCP server of an open editor, it stays until that has ended. Another update then uses `callwake.exe.old2`, and so on up to ten.
 
 `callwake doctor` and `callwake ui` check for a new release at most once every 24 hours and mention it if there is one. Set `CALLWAKE_NO_UPDATE_CHECK=1` to disable this check. No other command looks for updates.
 

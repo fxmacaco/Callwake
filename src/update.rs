@@ -541,19 +541,9 @@ impl Drop for StagedBinary {
 }
 
 /// Windows cannot overwrite a running executable but can rename it, so the old
-/// binary moves to `<exe>.old` and is deleted by the next callwake start.
+/// binary moves to `<exe>.old` and is deleted by a later callwake start.
 fn swap_running_exe(exe: &Path, staged: &Path) -> Result<()> {
-    let old = old_binary_path(exe);
-    match fs::remove_file(&old) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            return Err(update_error(format!(
-                "{} is still in use ({err}); close running callwake sessions and try again",
-                old.display()
-            )));
-        }
-        _ => {}
-    }
-
+    let old = free_old_binary_path(exe)?;
     rename_with_retry(exe, &old)
         .map_err(|err| update_error(format!("could not replace {} ({err})", exe.display())))?;
     let Err(err) = rename_with_retry(staged, exe) else {
@@ -586,21 +576,50 @@ fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-fn old_binary_path(exe: &Path) -> PathBuf {
-    let mut path = exe.as_os_str().to_os_string();
-    path.push(".old");
-    PathBuf::from(path)
+/// How many old binaries can be in use at once. Each belongs to programs that were
+/// started before one of the updates, such as the MCP server of an open editor.
+const MAX_OLD_BINARIES: usize = 10;
+
+/// `<exe>.old`, `<exe>.old2` and so on.
+fn old_binary_paths(exe: &Path) -> impl Iterator<Item = PathBuf> + '_ {
+    (1..=MAX_OLD_BINARIES).map(|number| {
+        let mut path = exe.as_os_str().to_os_string();
+        path.push(".old");
+        if number > 1 {
+            path.push(number.to_string());
+        }
+        PathBuf::from(path)
+    })
 }
 
-/// Best-effort removal of the `<exe>.old` file a previous update left behind.
-pub fn remove_old_binary() {
+/// The first of these names that no running program occupies.
+fn free_old_binary_path(exe: &Path) -> Result<PathBuf> {
+    let mut in_use = String::new();
+    for path in old_binary_paths(exe) {
+        match fs::remove_file(&path) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                in_use = format!("{} is still in use ({err})", path.display());
+            }
+            _ => return Ok(path),
+        }
+    }
+    Err(update_error(format!(
+        "{in_use}; close running callwake sessions and try again"
+    )))
+}
+
+/// Best-effort removal of the files that previous updates left behind. Those still
+/// in use stay until a later start.
+pub fn remove_old_binaries() {
     if let Ok(exe) = installed_exe() {
-        remove_old_binary_of(&exe);
+        remove_old_binaries_of(&exe);
     }
 }
 
-fn remove_old_binary_of(exe: &Path) {
-    let _ = fs::remove_file(old_binary_path(exe));
+fn remove_old_binaries_of(exe: &Path) {
+    for path in old_binary_paths(exe) {
+        let _ = fs::remove_file(path);
+    }
 }
 
 // --- Passive update notice --------------------------------------------------
@@ -992,7 +1011,7 @@ mod tests {
             let mode = fs::metadata(&exe).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o755);
         }
-        remove_old_binary_of(&exe);
+        remove_old_binaries_of(&exe);
         assert_eq!(file_names(&bin), [BINARY_NAME]);
     }
 
@@ -1017,17 +1036,105 @@ mod tests {
         assert!(!old.exists());
     }
 
+    /// Windows deletes no program that still runs. Several updates in a row used to
+    /// fail for that reason if an editor with an MCP server stayed open.
+    #[cfg(windows)]
     #[test]
-    fn removes_only_the_old_binary() {
+    fn updates_work_while_programs_of_earlier_versions_run() {
+        use std::process::{Child, Command, Stdio};
+
+        let tmp = TempDir::new().unwrap();
+        let exe = tmp.path().join("callwake.exe");
+        let staged = tmp.path().join("staged");
+        // Stands for a version of callwake: runs until its input ends.
+        let program = system_tool("sort");
+        let start = || -> Child {
+            Command::new(&exe)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let end = |mut child: Child| {
+            drop(child.stdin.take());
+            child.wait().unwrap();
+        };
+        // The file of a program is free some moments after its end.
+        let names_become = |expected: &[&str]| {
+            for _ in 0..100 {
+                remove_old_binaries_of(&exe);
+                if file_names(tmp.path()) == expected {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("{:?} instead of {expected:?}", file_names(tmp.path()));
+        };
+        let update = || {
+            fs::copy(&program, &staged).unwrap();
+            swap_running_exe(&exe, &staged).unwrap();
+        };
+
+        fs::copy(&program, &exe).unwrap();
+        let first = start();
+        update();
+        let second = start();
+        update();
+        let third = start();
+        update();
+        let all = [
+            "callwake.exe",
+            "callwake.exe.old",
+            "callwake.exe.old2",
+            "callwake.exe.old3",
+        ];
+        assert_eq!(file_names(tmp.path()), all);
+        remove_old_binaries_of(&exe);
+        assert_eq!(file_names(tmp.path()), all);
+
+        // A name is used again once its program has ended.
+        end(second);
+        names_become(&["callwake.exe", "callwake.exe.old", "callwake.exe.old3"]);
+        update();
+        assert_eq!(file_names(tmp.path()), all);
+
+        end(first);
+        end(third);
+        names_become(&["callwake.exe"]);
+    }
+
+    #[test]
+    fn nothing_changes_if_every_name_for_an_old_binary_is_in_use() {
+        let tmp = TempDir::new().unwrap();
+        let exe = tmp.path().join("callwake.exe");
+        let staged = tmp.path().join("staged");
+        fs::write(&exe, "v1").unwrap();
+        fs::write(&staged, "v2").unwrap();
+        // Like the file of a running program, a directory cannot be removed as a file.
+        for path in old_binary_paths(&exe) {
+            fs::create_dir(path).unwrap();
+        }
+
+        let err = swap_running_exe(&exe, &staged).unwrap_err().to_string();
+        assert!(err.contains("callwake.exe.old10 is still in use"), "{err}");
+        assert!(err.contains("close running callwake sessions"), "{err}");
+        assert_eq!(fs::read_to_string(&exe).unwrap(), "v1");
+        assert_eq!(fs::read_to_string(&staged).unwrap(), "v2");
+    }
+
+    #[test]
+    fn removes_only_old_binaries() {
         let tmp = TempDir::new().unwrap();
         let exe = tmp.path().join("callwake.exe");
         fs::write(&exe, "current").unwrap();
-        fs::write(tmp.path().join("callwake.exe.old"), "stale").unwrap();
+        for name in ["callwake.exe.old", "callwake.exe.old3", "other.exe.old"] {
+            fs::write(tmp.path().join(name), "stale").unwrap();
+        }
 
-        remove_old_binary_of(&exe);
-        assert_eq!(file_names(tmp.path()), ["callwake.exe"]);
+        remove_old_binaries_of(&exe);
+        assert_eq!(file_names(tmp.path()), ["callwake.exe", "other.exe.old"]);
         // Nothing to remove is not an error.
-        remove_old_binary_of(&exe);
+        remove_old_binaries_of(&exe);
         assert_eq!(fs::read_to_string(&exe).unwrap(), "current");
     }
 

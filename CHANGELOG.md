@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Fixed
+
+- On Windows, `callwake update` and `install.ps1` failed if a program from before the last update was still running, such as the MCP server of an editor that had stayed open. Each old version now keeps a file of its own until nothing uses it anymore.
+
 ## [1.2.1] - 2027-01-01
 
 Corrects four mistakes, three of them on macOS, which reports changes of files out of order and sometimes twice. A test that failed now and then on GitHub has led to them.

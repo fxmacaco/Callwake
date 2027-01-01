@@ -87,14 +87,19 @@ function Add-ToUserPath {
 }
 
 # Windows does not overwrite a running program, such as the daemon or MCP server of the installed
-# version, but lets it be renamed. callwake deletes the old file on one of its next starts.
+# version, but lets it be renamed. callwake deletes the old files on one of its next starts.
 function Install-CallwakeBinary {
     param([string]$Source, [string]$Destination)
 
-    $old = "$Destination.old"
+    $old = $null
     $hasOld = $false
     if (Test-Path -LiteralPath $Destination) {
-        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+        # A program from before an earlier update may still use the first of these names.
+        foreach ($number in @('') + (2..10)) {
+            $old = "$Destination.old$number"
+            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            if (-not (Test-Path -LiteralPath $old)) { break }
+        }
         try {
             Move-Item -LiteralPath $Destination -Destination $old -Force
         } catch {

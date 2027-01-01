@@ -6,7 +6,7 @@ use std::time::Duration;
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(2);
 
 fn main() -> ExitCode {
-    callwake::update::remove_old_binary();
+    callwake::update::remove_old_binaries();
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
         Err(err) => {
