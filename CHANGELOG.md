@@ -39,6 +39,7 @@ Callwake now speaks up at the right moment: it offers an outline before a huge f
 
 ### Fixed
 
+- A Rust error in the code of a macro, such as `assert_eq!` with two types that cannot be compared, was reported in the file of Rust or of the library that defines the macro, and the check of the edited file was `partial`. It is now reported in the line that uses the macro.
 - After a Java file was deleted, or a class in a file with another name was used, `check --dependents`, `review` and the hook at the end left out files in the same package that still used it, and could report that all was well.
 - The first check of a Java file after another one was changed could still be about the old code.
 - Changes of files outside of a project that it uses could go unnoticed: C and C++ headers, libraries in `extraPaths` of Pyright, and modules in the same `go.work`.

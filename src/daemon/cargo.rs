@@ -475,7 +475,7 @@ impl CargoReport {
                     // The library and its tests are compiled one by one from the same files.
                     let fix = uris.import_fix(&message, dir);
                     import_fixes.extend(fix.filter(|fix| !import_fixes.contains(fix)));
-                    match uris.locate(&message, dir) {
+                    match uris.locate(&message, dir, package) {
                         Some(item) => by_uri.entry(item.uri.clone()).or_default().push(item),
                         None if message.is_error() && !message.sums_up() => {
                             unlocated.get_or_insert(message.message);
@@ -662,24 +662,48 @@ fn recent_files_below(package: &Path, since: SystemTime) -> Vec<PathBuf> {
 struct SourceUris(HashMap<PathBuf, Option<String>>);
 
 impl SourceUris {
-    /// Returns the diagnostic for `message` of a compiler in `dir`, if it is about a file.
-    fn locate(&mut self, message: &RustcMessage, dir: &Path) -> Option<DiagnosticItem> {
+    /// Returns the diagnostic for `message` of a compiler that works in `dir` on a crate of
+    /// `package`, if it is about a file.
+    fn locate(
+        &mut self,
+        message: &RustcMessage,
+        dir: &Path,
+        package: &Path,
+    ) -> Option<DiagnosticItem> {
         let severity = message.severity()?;
         let primary = message.spans.iter().find(|span| span.is_primary)?;
-        // The code of a macro may not be on this computer, but its caller is.
+        let mut text = message.text(primary);
+        // From the code of a macro to its caller, which can be a macro too. Code of macros may not
+        // be on this computer.
         let callers = std::iter::successors(Some(primary), |span| {
             span.expansion.as_deref().map(|expansion| &expansion.span)
         });
-        let (uri, span) = callers
+        let mut places: Vec<_> = callers
             .filter_map(|span| Some((self.uri(&dir.join(&span.file_name))?, span)))
-            .next()?;
+            .collect();
+        let (mut uri, mut span) = places.pop()?;
+        if !places.is_empty() {
+            // Like the compiler when it prints this: nobody can correct `assert_eq!` or the macro
+            // of a library, but those of the package itself.
+            let package = canonicalize_best_effort(package);
+            let own = places.into_iter().find(|(_, span)| {
+                let file = canonicalize_best_effort(&dir.join(&span.file_name));
+                let mut dirs = file.ancestors().skip(1);
+                dirs.find(|dir| dir.join("Cargo.toml").is_file()) == Some(&package)
+            });
+            if let Some(own) = own {
+                let caller = display_path(Path::new(&span.file_name));
+                text.push_str(&format!("\nmacro used at {caller}:{}", span.line_start));
+                (uri, span) = own;
+            }
+        }
         Some(DiagnosticItem {
             uri,
             range: span.range(),
             severity,
             code: message.code.as_ref().map(|code| code.code.clone()),
             source: Some("rustc".to_string()),
-            message: message.text(primary),
+            message: text,
         })
     }
 
@@ -908,6 +932,62 @@ mod tests {
         // Characters outside of the basic plane count twice in the protocol.
         assert_eq!((item.range.start.line, item.range.start.character), (2, 20));
         assert_eq!(item.range.end.character, 21);
+    }
+
+    /// Whoever checks a file is told about errors in it, not about a file of Rust or a library.
+    #[test]
+    fn errors_in_macros_are_about_code_of_the_package() {
+        let project = Project::new();
+        let root = &project.root;
+        let library = root.join("vendor/library");
+        for (file, text) in [
+            (root.join("Cargo.toml"), ""),
+            (root.join("src/macros.rs"), ""),
+            (library.join("Cargo.toml"), ""),
+            (library.join("src/lib.rs"), ""),
+        ] {
+            fs::create_dir_all(file.parent().expect("parent")).expect("create directory");
+            fs::write(file, text).expect("write file");
+        }
+        let library = "vendor/library/src/lib.rs";
+        for (files, expected, caller) in [
+            (vec![library, "src/lib.rs"], "src/lib.rs", false),
+            (vec![library, library, "src/lib.rs"], "src/lib.rs", false),
+            (
+                vec!["/rustc/1/core/macros.rs", "src/lib.rs"],
+                "src/lib.rs",
+                false,
+            ),
+            (vec!["src/macros.rs", "src/lib.rs"], "src/macros.rs", true),
+            (
+                vec![library, "src/macros.rs", "src/lib.rs"],
+                "src/macros.rs",
+                true,
+            ),
+        ] {
+            let mut error = error_at("src/lib.rs");
+            let chain = files.iter().rev().fold(Value::Null, |caller, file| {
+                let mut span = span(file, "    demo!(a, b);", [5, 16]);
+                if !caller.is_null() {
+                    span["expansion"] = json!({ "span": caller, "macro_decl_name": "demo!" });
+                }
+                span
+            });
+            error["spans"] = json!([chain]);
+            let error = project.message(root, error);
+            let report = project.report(&[error, finished(false)], false, ONE_ERROR);
+            assert!(report.verdict.is_complete());
+            let uri = path_to_uri(&root.join(expected)).expect("uri");
+            let summary = report.store.query(QueryTarget::File(&uri), 10);
+            assert_eq!(summary.diagnostics.len(), 1, "{files:?}");
+            let message = &summary.diagnostics[0].message;
+            assert!(message.starts_with("mismatched types\nexpected `u8`"));
+            assert_eq!(
+                message.ends_with("\nmacro used at src/lib.rs:3"),
+                caller,
+                "{files:?}"
+            );
+        }
     }
 
     /// Both packages call their file `src/lib.rs`.

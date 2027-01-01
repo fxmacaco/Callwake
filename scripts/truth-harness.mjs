@@ -157,6 +157,7 @@ const RUST = {
     { name: "E0277 missing trait", files: rust("pub struct S;\npub fn a() -> String {\n    S.to_string();\n    format!(\"{}\", S)\n}") },
     { name: "E0425 unknown name", files: rust("pub fn a() -> i64 {\n    missing\n}") },
     { name: "E0432 unknown import", files: rust("pub use crate::nowhere::Thing;") },
+    { name: "E0369 in a macro of Rust", files: rust("pub struct S;\npub fn a() {\n    assert_eq!(S, S);\n}") },
     { name: "syntax error", files: rust("pub fn a( -> i64 { 1 }") },
     { name: "denied lint", files: rust("#[deny(unused_variables)]\npub fn a() {\n    let unused = 1;\n}") },
     { name: "error in unit test", files: rust("#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {\n        let s = String::new();\n        drop(s);\n        assert!(s.is_empty());\n    }\n}") },
@@ -174,7 +175,9 @@ const RUST = {
     const errors = [];
     for (const line of done.stdout.split("\n").filter((text) => text.startsWith("{"))) {
       const { reason, message } = JSON.parse(line);
-      const span = message?.spans?.find((candidate) => candidate.is_primary);
+      let span = message?.spans?.find((candidate) => candidate.is_primary);
+      // Errors in the code of a macro are about the line that uses it.
+      while (span?.expansion) span = span.expansion.span;
       if (reason === "compiler-message" && message.level === "error" && span) {
         errors.push({ file: span.file_name.replaceAll("\\", "/"), code: message.code?.code ?? "" });
       }
