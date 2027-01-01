@@ -642,6 +642,11 @@ impl DaemonState {
             .await
             .map_err(DaemonError::BackgroundTask)??;
         watch.watch(&session);
+        // Symbols only depend on the text of the file itself.
+        #[cfg(unix)]
+        if req.method != "lsp/outline" {
+            session.await_changes().await;
+        }
         tokio::spawn(Self::sync_file(session, file))
             .await
             .map_err(DaemonError::BackgroundTask)?
@@ -657,6 +662,8 @@ async fn has_changed(
     known: &mut HashMap<PathBuf, Option<ContentId>>,
 ) -> bool {
     let session: &WorkspaceSession = &document.session;
+    #[cfg(unix)]
+    session.await_changes().await;
     let documents = session.documents.lock().await;
     if session.is_config_outdated()
         || session.has_other_packages()

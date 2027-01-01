@@ -510,6 +510,14 @@ impl WorkspaceSession {
         }
     }
 
+    /// Waits until the watcher knows everything that was changed before now.
+    #[cfg(unix)]
+    pub(super) async fn await_changes(&self) {
+        if let Some(watcher) = &self.watcher {
+            watcher.catch_up().await;
+        }
+    }
+
     /// Returns true if changes of files that are not open are noticed.
     pub(super) fn watches_files(&self) -> bool {
         self.watcher.is_some()

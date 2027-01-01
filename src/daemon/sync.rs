@@ -22,6 +22,15 @@ pub const DEFAULT_MAX_OPEN_DOCUMENTS: usize = 128;
 /// Maximum number of distinct changed paths remembered between two requests.
 pub const MAX_PENDING_WATCHED_PATHS: usize = 8192;
 
+/// Longest wait for the operating system to report what was changed so far.
+#[cfg(unix)]
+const MARK_LIMIT: Duration = Duration::from_secs(1);
+
+/// Wait for the same without [`Marks`]. Linux reports at once.
+#[cfg(unix)]
+const UNMARKED_DELAY: Duration =
+    Duration::from_millis(if cfg!(target_os = "macos") { 150 } else { 0 });
+
 /// Identifies the content of a file.
 ///
 /// The time of modification does not: some file systems only know full seconds, and tools restore
@@ -755,7 +764,60 @@ pub struct WorkspaceWatcher {
     _source: crate::ipc::windows::DirectoryWatcher,
     #[cfg(unix)]
     _source: Arc<Mutex<notify::RecommendedWatcher>>,
+    #[cfg(unix)]
+    marks: Option<Arc<Marks>>,
     pending: Arc<Mutex<PendingChanges>>,
+}
+
+/// A directory of its own that is watched together with the workspace. The operating system reports
+/// changes in order, so once it has reported a file in there, everything that was changed before that
+/// file was created is known. On macOS, this can take a tenth of a second and more.
+#[cfg(unix)]
+struct Marks {
+    dir: PathBuf,
+    sent: std::sync::atomic::AtomicU64,
+    reached: tokio::sync::watch::Sender<u64>,
+}
+
+#[cfg(unix)]
+impl Marks {
+    /// Returns `None` if there is no place for them. On macOS, this has to be on the same disk as
+    /// `root`, because only the changes of one disk are in order.
+    fn for_workspace(root: &Path) -> Option<Self> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        static CREATED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        let number = CREATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("callwake-marks-{}-{number}", std::process::id());
+        let parent = fs::canonicalize(std::env::temp_dir()).ok()?;
+        let disk_of = |path: &Path| fs::metadata(path).ok().map(|metadata| metadata.dev());
+        let is_ordered = !cfg!(target_os = "macos") || disk_of(&parent) == disk_of(root);
+        if parent.starts_with(root) || !is_ordered {
+            return None;
+        }
+        let dir = parent.join(name);
+        // One that an earlier process has left behind is as good, if it is ours.
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+        Some(Self {
+            dir,
+            sent: std::sync::atomic::AtomicU64::new(0),
+            reached: tokio::sync::watch::Sender::new(0),
+        })
+    }
+
+    /// Returns the number of the mark that an event at `path` is about.
+    fn number_of(&self, path: &Path) -> Option<u64> {
+        let name = path.strip_prefix(&self.dir).ok()?;
+        name.to_str()?.parse().ok()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Marks {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
 }
 
 impl WorkspaceWatcher {
@@ -777,14 +839,43 @@ impl WorkspaceWatcher {
             worktrees: HashMap::new(),
             worktrees_read_at: Instant::now(),
         };
-        let source = watch_directory(root, recorder)
+        #[cfg(unix)]
+        let marks = Marks::for_workspace(root).map(Arc::new);
+        #[cfg(unix)]
+        let source = watch_directory(root, recorder, marks.clone());
+        #[cfg(windows)]
+        let source = watch_directory(root, recorder);
+        let source = source
             .map_err(|e| CallwakeError::Protocol(format!("failed to watch workspace root: {e}")))?;
         // Only now, so that nothing can change unnoticed after it was listed.
         list_below(root, &listing, root, Found::AtStart, |_| true);
         Ok(Self {
             _source: source,
+            #[cfg(unix)]
+            marks,
             pending,
         })
+    }
+
+    /// Waits until all changes before now are known, or [`MARK_LIMIT`] has passed.
+    #[cfg(unix)]
+    pub async fn catch_up(&self) {
+        let Some(marks) = &self.marks else {
+            return tokio::time::sleep(UNMARKED_DELAY).await;
+        };
+        let sent = &marks.sent;
+        let number = 1 + sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mark = marks.dir.join(number.to_string());
+        let mut reached = marks.reached.subscribe();
+        if fs::write(&mark, "").is_ok() {
+            // A later one of somebody else will do as well.
+            let is_reached = reached.wait_for(|latest| *latest >= number);
+            let _ = tokio::time::timeout(MARK_LIMIT, is_reached).await;
+            let _ = fs::remove_file(&mark);
+        } else {
+            // The system may have deleted the directory because it was not used for days.
+            tokio::time::sleep(UNMARKED_DELAY).await;
+        }
     }
 
     /// Takes the net change of every path touched since the last call, ordered by path.
@@ -838,15 +929,36 @@ fn watch_directory(
 fn watch_directory(
     root: &Path,
     mut recorder: ChangeRecorder,
+    marks: Option<Arc<Marks>>,
 ) -> notify::Result<Arc<Mutex<notify::RecommendedWatcher>>> {
     use notify::Watcher;
 
+    enum Message {
+        Change(DirectoryChange),
+        Mark(u64),
+    }
+
     let (sender, changes) = std::sync::mpsc::sync_channel(MAX_PENDING_WATCHED_PATHS);
     let (pending, watched) = (Arc::clone(&recorder.pending), root.to_path_buf());
-    let watcher = notify::recommended_watcher(move |event| {
-        for change in directory_changes(&watched, event) {
+    let known_marks = marks.clone();
+    let watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let mark = known_marks.as_ref().zip(event.as_ref().ok());
+        let mark = mark.and_then(|(marks, event)| {
+            let mut paths = event.paths.iter();
+            paths.find_map(|path| path.starts_with(&marks.dir).then(|| marks.number_of(path)))
+        });
+        let messages = match mark {
+            // The directory itself, for example.
+            Some(None) => Vec::new(),
+            Some(Some(number)) => vec![Message::Mark(number)],
+            None => {
+                let changes = directory_changes(&watched, event).into_iter();
+                changes.map(Message::Change).collect()
+            }
+        };
+        for message in messages {
             // Never waits for the recorder, which may be waiting for the watcher.
-            if sender.try_send(change).is_err() {
+            if sender.try_send(message).is_err() {
                 lock(&pending).overflow();
             }
         }
@@ -864,15 +976,31 @@ fn watch_directory(
             }
         }));
     }
+    let reached = marks.clone();
     // Ends when the watcher is dropped.
     std::thread::Builder::new()
         .name("callwake-watcher".to_string())
         .spawn(move || {
-            for change in changes {
-                recorder.on_change(change);
+            for message in changes {
+                match message {
+                    Message::Change(change) => recorder.on_change(change),
+                    Message::Mark(number) => {
+                        if let Some(marks) = &reached {
+                            let later = |latest: &mut u64| {
+                                let is_later = number > *latest;
+                                *latest = number.max(*latest);
+                                is_later
+                            };
+                            marks.reached.send_if_modified(later);
+                        }
+                    }
+                }
             }
         })
         .map_err(notify::Error::io)?;
+    if let Some(marks) = &marks {
+        lock(&watcher).watch(&marks.dir, notify::RecursiveMode::NonRecursive)?;
+    }
     lock(&watcher).watch(root, notify::RecursiveMode::Recursive)?;
     Ok(watcher)
 }
@@ -1011,6 +1139,42 @@ mod tests {
             );
         }
         seen
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn all_changes_so_far_are_known_after_catching_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        for dir in ["src", "src/deep", "lib"] {
+            fs::create_dir(root.join(dir)).unwrap();
+        }
+        let watcher = WorkspaceWatcher::watch(&root).unwrap();
+        for round in 0..50 {
+            let files = ["src/a.ts", "src/deep/b.ts", "lib/c.ts"].map(|file| root.join(file));
+            for file in &files {
+                fs::write(file, format!("{round}")).unwrap();
+            }
+            watcher.catch_up().await;
+            let changes = watcher.drain_pending();
+            let changed: BTreeSet<PathBuf> = changes.into_iter().map(|event| event.path).collect();
+            // macOS may still report the directories.
+            let missing: Vec<_> = files
+                .iter()
+                .filter(|file| !changed.contains(*file))
+                .collect();
+            assert!(missing.is_empty(), "round {round}: {missing:?}");
+        }
+        // Each wait removes its mark.
+        let marks = watcher.marks.as_ref().unwrap();
+        assert_eq!(fs::read_dir(&marks.dir).unwrap().count(), 0);
+        let dir = marks.dir.clone();
+        drop(watcher);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while dir.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!dir.exists());
     }
 
     #[test]

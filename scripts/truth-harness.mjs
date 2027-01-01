@@ -7,7 +7,7 @@
 //   cargo build --release --locked
 //   node scripts/truth-harness.mjs [--bin <callwake>]
 //        [--only rust,typescript,python,go,csharp,java,kotlin,cpp] [--runs 300]
-//        [--workers 3] [--suite cases,regressions] [--rounds 20] [--match <part of the name of regressions>]
+//        [--workers 3] [--suite cases,regressions] [--rounds 20] [--match <part of the name>]
 //        [--path <dir with servers and compilers>]... [--json <file>]
 //        [--typescript-server vtsls|tsc|typescript-language-server]
 //
@@ -646,7 +646,9 @@ async function runEcosystem(name, temp) {
   fs.mkdirSync(root);
 
   // The verdict of the compiler on every variant of every case. It does not depend on the run.
-  const plan = ecosystem.cases.flatMap((scenario) => [false, true].map((hinted) => ({ scenario, hinted })));
+  const cases = ecosystem.cases.filter((scenario) => scenario.name.includes(opt.match));
+  if (!cases.length) return null;
+  const plan = cases.flatMap((scenario) => [false, true].map((hinted) => ({ scenario, hinted })));
   const oracle = new Worker(ecosystem, 99, root);
   oracle.write({});
   await ecosystem.prepare?.(oracle.dir, oracle.toolEnv);
