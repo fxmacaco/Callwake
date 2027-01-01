@@ -147,7 +147,7 @@ fn environment() -> String {
 fn install_servers() -> TempDir {
     let dir = TempDir::new().expect("create installation");
     let bin = dir.path().join("bin");
-    for name in ["vtsls", "pyright-langserver"] {
+    for name in ["vtsls", "pyright-langserver", "clangd"] {
         install_server(&bin, name, None);
     }
     let config = dir.path().join("config");
@@ -233,6 +233,14 @@ impl Workspace {
         let workspace = Self::empty(behavior);
         workspace.write("pyproject.toml", "[project]\nname = \"demo\"\n");
         workspace.write("callwake.toml", "[servers.python]\npreset = \"pyright\"\n");
+        workspace
+    }
+
+    /// C++ project checked with `clangd`.
+    pub fn cpp(behavior: &str) -> Self {
+        let workspace = Self::empty(behavior);
+        workspace.write("compile_flags.txt", "-std=c++17\n");
+        workspace.write("callwake.toml", "[servers.cpp]\npreset = \"clangd\"\n");
         workspace
     }
 
@@ -1540,6 +1548,28 @@ pub mod fake_server {
                             publish(&uri, Some(version), &format!("version {version}"));
                             progress("end");
                         }
+                    });
+                }
+                // Like `clangd` on a busy machine, where the thread that reads the headers again
+                // only wakes up after the first report and the word that there is nothing to do.
+                "reads-headers-late" => {
+                    let (uri, version) = (uri.to_string(), version.unwrap_or_default());
+                    let status = {
+                        let uri = uri.clone();
+                        move |state: &str| {
+                            let params = json!({ "uri": uri, "state": state });
+                            notify("textDocument/clangd.fileStatus", params);
+                        }
+                    };
+                    if version > 1 {
+                        publish(&uri, Some(version), "old headers");
+                        status("idle");
+                    }
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(100));
+                        status("parsing includes");
+                        publish(&uri, Some(version), &format!("version {version}"));
+                        status("idle");
                     });
                 }
                 _ => publish(

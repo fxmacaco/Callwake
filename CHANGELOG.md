@@ -45,6 +45,7 @@ Callwake now speaks up at the right moment: it offers an outline before a huge f
 - A new, changed or deleted Python library in the project only counted after five seconds, or not at all. A check of a library after one of a file that imports it waited for 15 seconds and found nothing.
 - With `compile_flags.txt`, a `.h` file of a C++ project was taken for C, and had an error that no compiler reports.
 - After a change of `compile_commands.json`, `compile_flags.txt` or `.clangd`, checks still used the old options for some seconds.
+- After an edit of a C or C++ file and one of its headers, a busy computer could get an answer that was still about the old header, without the new errors.
 - On macOS, a check could miss a change of another file that was made just before, because the system reports changes late. Checks on macOS and Linux now wait until all of them are known.
 - A Go file that was deleted and restored could be reported as missing until the server was restarted, and checks were often `partial` after a file was added.
 - The type in `static Cart total()` was taken for a definition of `Cart`.

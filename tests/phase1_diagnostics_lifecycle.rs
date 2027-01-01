@@ -37,6 +37,10 @@ const TESTS: &[(&str, fn())] = &[
         early_push_of_a_busy_server_is_not_a_result,
     ),
     (
+        "a_server_that_has_not_read_the_headers_again_is_not_done",
+        a_server_that_has_not_read_the_headers_again_is_not_done,
+    ),
+    (
         "servers_end_with_their_helpers_but_without_each_other",
         servers_end_with_their_helpers_but_without_each_other,
     ),
@@ -195,6 +199,18 @@ fn dead_server_is_replaced_without_serving_its_cache() {
     kill_process(second[0]);
     assert!(daemon.server_pids().is_empty());
     assert_eq!(messages(&daemon.check(&file)), ["main.ts from server 3"]);
+}
+
+fn a_server_that_has_not_read_the_headers_again_is_not_done() {
+    let workspace = Workspace::cpp("reads-headers-late");
+    let file = workspace.write("main.cpp", "int a;\n");
+    let daemon = Daemon::new();
+    for version in 1..=4 {
+        workspace.write("main.cpp", &format!("int a = {version};\n"));
+        let summary = daemon.check(&file);
+        assert_eq!(messages(&summary), [format!("version {version}")]);
+        assert_eq!(summary.status, CheckStatus::Complete);
+    }
 }
 
 fn early_push_of_a_busy_server_is_not_a_result() {

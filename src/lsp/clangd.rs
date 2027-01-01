@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use std::{env, fs};
 
 use serde_json::{json, Value};
@@ -31,6 +31,55 @@ const COMPILERS: [&str; 6] = ["gcc", "g++", "cc", "c++", "clang", "clang++"];
 
 /// Notification that tells what the server does with a file.
 pub const FILE_STATUS_METHOD: &str = "textDocument/clangd.fileStatus";
+
+/// Time without a [`FILE_STATUS_METHOD`] after which the server has nothing left to do for a file,
+/// even if it did not say that it has read the headers.
+const IDLE_LIMIT: Duration = Duration::from_millis(500);
+
+/// What the server has said about its work on the latest version of a file.
+///
+/// One thread parses the file, and another one reads its headers again. The first one asks for that,
+/// and then reports on the file with the old headers. If the second one only wakes up after that, which
+/// happens on a busy machine, the server is idle for a moment although the final report is missing.
+///
+/// The default is that of a file that was opened just now, for which there are no old headers.
+#[derive(Debug, Default)]
+pub struct FileWork {
+    /// It has read the headers for this version, or is doing it.
+    has_headers: bool,
+    /// The version before was not done when this one was sent, so that it is not certain which of
+    /// them the server means.
+    overlaps: bool,
+    idle_since: Option<Instant>,
+}
+
+impl FileWork {
+    /// Has to be called before another version is sent.
+    pub fn note_sent(&mut self) {
+        let is_done = self.time_left() == Some(Duration::ZERO);
+        *self = Self {
+            overlaps: !is_done,
+            ..Self::default()
+        };
+    }
+
+    /// Takes the `state` of a [`FILE_STATUS_METHOD`], such as `parsing includes, parsing main file`.
+    /// The server keeps the steps that take the least time to itself.
+    pub fn on_status(&mut self, state: &str) {
+        self.has_headers |= state.contains("parsing includes");
+        self.idle_since = (state == "idle").then(Instant::now);
+    }
+
+    /// Returns how long the server has to stay idle from now on until its work on the file is done.
+    /// `None` if it is not idle.
+    fn time_left(&self) -> Option<Duration> {
+        let idle_for = self.idle_since?.elapsed();
+        Some(match self.has_headers && !self.overlaps {
+            true => Duration::ZERO,
+            false => IDLE_LIMIT.saturating_sub(idle_for),
+        })
+    }
+}
 
 const COMMANDS_FILE: &str = "compile_commands.json";
 
@@ -177,11 +226,25 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 }
 
 impl LspClient {
+    /// Has to be called before a version of a file is sent, which opens it if it `is_new`.
+    pub(crate) fn note_clangd_version(&self, uri: &str, is_new: bool) {
+        if self.progress().signal() != ReadinessSignal::EveryVersion {
+            return;
+        }
+        let mut files = self.clangd_files();
+        let work = files.entry(uri.to_string()).or_default();
+        if is_new {
+            *work = FileWork::default();
+        } else {
+            work.note_sent();
+        }
+    }
+
     /// Waits for the report on the version of `target`. There is one for each.
     ///
     /// The first one may still be about the old headers. Once these are read, the server says that it
-    /// is idle, see [`FILE_STATUS_METHOD`], although it only now has what it takes for the final
-    /// report. It works on that before anything else that it is asked about the file.
+    /// is idle, see [`FileWork`], although it only now has what it takes for the final report. It works
+    /// on that before anything else that it is asked about the file.
     pub(crate) async fn settle_clangd(
         &self,
         target: &DiagnosticsTarget<'_>,
@@ -201,12 +264,14 @@ impl LspClient {
                     "the language server has not reported on this version of the file",
                 ));
             }
-            let has_read_headers = {
-                let store = self.lock_diagnostics()?;
-                store.has_fresh_push(target.uri, target.push_baseline, target.version)
-                    && store.is_push_final(target.uri)
-            };
-            if has_read_headers {
+            let has_report = self.lock_diagnostics()?.has_fresh_push(
+                target.uri,
+                target.push_baseline,
+                target.version,
+            );
+            let work = self.clangd_files().get(target.uri).map(FileWork::time_left);
+            let time_left = work.flatten();
+            if has_report && time_left == Some(Duration::ZERO) {
                 let params = json!({ "textDocument": { "uri": target.uri } });
                 let answer = self.request_within("textDocument/documentSymbol", params, remaining);
                 match answer.await {
@@ -218,7 +283,9 @@ impl LspClient {
                     Err(err) => return Err(err),
                 }
             }
-            let _ = timeout(remaining, activity.changed()).await;
+            let wait = time_left.filter(|left| !left.is_zero());
+            let wait = wait.map_or(remaining, |left| left.min(remaining));
+            let _ = timeout(wait, activity.changed()).await;
         }
     }
 
@@ -397,6 +464,52 @@ mod tests {
             fs::write(&header, text).unwrap();
             assert_eq!(is_objective_c(&header), expected, "{text}");
         }
+    }
+
+    /// Returns whether the work is done after each of the `states`.
+    fn done_after(work: &mut FileWork, states: &[&str]) -> Vec<bool> {
+        let is_done = |state: &&str| {
+            work.on_status(state);
+            work.time_left() == Some(Duration::ZERO)
+        };
+        states.iter().map(is_done).collect()
+    }
+
+    #[test]
+    fn a_file_is_not_done_before_its_headers_are_read() {
+        let mut work = FileWork::default();
+        let states = ["parsing includes, running Update", "idle"];
+        assert_eq!(done_after(&mut work, &states), [false, true]);
+
+        work.note_sent();
+        assert_eq!(work.time_left(), None);
+        let states = [
+            "file is queued",
+            "parsing includes, parsing main file",
+            "idle",
+            "idle",
+        ];
+        assert_eq!(done_after(&mut work, &states), [false, false, true, true]);
+
+        // The thread for the headers wakes up late.
+        work.note_sent();
+        let states = ["file is queued", "idle", "parsing includes", "idle"];
+        assert_eq!(done_after(&mut work, &states), [false, false, false, true]);
+    }
+
+    #[test]
+    fn versions_that_overlap_need_more_time() {
+        let mut work = FileWork::default();
+        done_after(&mut work, &["parsing includes"]);
+        work.note_sent();
+        let states = ["idle", "file is queued", "parsing includes", "idle"];
+        assert_eq!(done_after(&mut work, &states), [false; 4]);
+        assert!(work.time_left().is_some_and(|left| left <= IDLE_LIMIT));
+        work.idle_since = Instant::now().checked_sub(IDLE_LIMIT);
+        assert_eq!(work.time_left(), Some(Duration::ZERO));
+        // The next one is certain again.
+        work.note_sent();
+        assert!(!work.overlaps);
     }
 
     #[test]

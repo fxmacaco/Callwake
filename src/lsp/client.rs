@@ -487,6 +487,8 @@ struct Connection {
     marks_sent: AtomicU64,
     /// The latest of them that it has reached.
     mark_reached: watch::Sender<u64>,
+    /// What `clangd` does, for each open file.
+    clangd_files: Mutex<HashMap<String, clangd::FileWork>>,
     /// The first lines that the server wrote to its error output.
     complaints: Mutex<Vec<String>>,
     /// Why the server is gone, once it is.
@@ -712,6 +714,10 @@ impl Connection {
     fn is_dead(&self) -> bool {
         self.exit.borrow().is_some()
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn request_message(id: u64, method: &str, params: Value) -> Value {
@@ -966,6 +972,7 @@ impl LspClient {
             told_at: Mutex::default(),
             marks_sent: AtomicU64::new(0),
             mark_reached: watch::Sender::new(0),
+            clangd_files: Mutex::default(),
             complaints: Mutex::default(),
             exit: watch::Sender::new(None),
             kill: Notify::new(),
@@ -1142,6 +1149,11 @@ impl LspClient {
 
     pub fn language(&self) -> Language {
         self.language
+    }
+
+    /// Returns what `clangd` does, for each open file.
+    pub(crate) fn clangd_files(&self) -> MutexGuard<'_, HashMap<String, clangd::FileWork>> {
+        lock(&self.connection.clangd_files)
     }
 
     /// Returns when the server was last told about changed files.
@@ -1446,6 +1458,7 @@ impl LspClient {
         version: i32,
         text: &str,
     ) -> Result<()> {
+        self.note_clangd_version(uri, true);
         self.notify(
             "textDocument/didOpen",
             json!({
@@ -1492,6 +1505,7 @@ impl LspClient {
             // Without it, `clangd` stays silent if no header has changed.
             params["forceRebuild"] = json!(true);
         }
+        self.note_clangd_version(uri, false);
         self.notify("textDocument/didChange", params).await
     }
 
@@ -1511,6 +1525,7 @@ impl LspClient {
     }
 
     pub async fn did_close(&self, uri: &str) -> Result<()> {
+        self.clangd_files().remove(uri);
         self.notify(
             "textDocument/didClose",
             json!({ "textDocument": { "uri": uri } }),
@@ -2294,14 +2309,13 @@ fn handle_notification(method: &str, params: &Value, connection: &Connection) {
         }
         clangd::FILE_STATUS_METHOD => {
             let uri = params["uri"].as_str().unwrap_or_default();
-            if params["state"] == "idle" {
-                let uri = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
-                if let Ok(mut store) = connection.diagnostics.lock() {
-                    let latest = store.push_revision(&uri);
-                    store.mark_push_final(&uri, latest);
-                }
-                connection.signal_activity();
+            let uri = normalize_uri(uri).unwrap_or_else(|_| uri.to_string());
+            let mut files = lock(&connection.clangd_files);
+            if let Some(work) = files.get_mut(&uri) {
+                work.on_status(params["state"].as_str().unwrap_or_default());
             }
+            drop(files);
+            connection.signal_activity();
         }
         java::STATUS_METHOD => {
             if let Ok(mut tracker) = connection.progress.lock() {

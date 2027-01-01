@@ -152,14 +152,16 @@ jobs:
           curl -fsSL https://services.gradle.org/distributions/gradle-9.8.2-bin.zip -o g.zip && unzip -q g.zip && ./gradle-9.8.2/bin/gradle wrapper --gradle-version 9.8.2 -q && ./gradlew --version
       - name: Compare
         run: node scripts/truth-harness.mjs --bin target/release/callwake --only "${{ matrix.only }}" --runs 90 --rounds 10 --workers 2 --json truth.json | tee truth.txt; exit "${PIPESTATUS[0]}"
-      - name: Old and new version after a change of another file
-        if: always() && matrix.only == 'cpp'
+      - name: With and without waiting for late reports
+        if: always() && (matrix.only == 'cpp' || matrix.only == 'python,go')
         run: |
-          git fetch -q --depth 1 origin de9d37fb6ec3ce8a024fcb6b5c1cea2f200294a3
-          git worktree add -q "$RUNNER_TEMP/old" FETCH_HEAD
-          (cd "$RUNNER_TEMP/old" && cargo build -q --release --locked --target-dir "$RUNNER_TEMP/old-target")
-          for bin in "$RUNNER_TEMP/old-target/release/callwake" target/release/callwake; do
-            echo "== $bin"; node scripts/truth-harness.mjs --bin "$bin" --only cpp --match "header in other" --runs 300 --workers 3 | head -12 || true
+          cp target/release/callwake "$RUNNER_TEMP/with"
+          sed -i.bak 's/watcher.catch_up().await/std::future::ready(()).await/' src/daemon/server/session.rs
+          ! cmp -s src/daemon/server/session.rs src/daemon/server/session.rs.bak
+          cargo build -q --release --locked && cp target/release/callwake "$RUNNER_TEMP/without"
+          for bin in without with without with; do
+            if [ "${{ matrix.only }}" = cpp ]; then set -- cpp "header" 400; else set -- python "" 200; fi
+            echo "== $bin $1"; node scripts/truth-harness.mjs --bin "$RUNNER_TEMP/$bin" --only "$1" --match "$2" --suite cases --runs "$3" --workers 3 | head -12 || true
           done
       - name: What went wrong
         if: failure()
