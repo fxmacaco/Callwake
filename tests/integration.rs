@@ -31,6 +31,8 @@ impl IsolatedDaemon {
             .env("USERNAME", &user)
             .env("USER", &user)
             .env("CALLWAKE_STATS_PATH", home.join("stats.json"))
+            // No test depends on the network, or leaves a request behind.
+            .env("CALLWAKE_NO_UPDATE_CHECK", "1")
             .stdin(Stdio::null());
         // Where `rust-analyzer` finds the toolchain once the home directory is another one.
         if let Some(real_home) = std::env::var_os("HOME") {
@@ -722,6 +724,7 @@ fn ui_cli_binds_loopback_and_serves_html_api_and_404() {
 
     let mut child = Command::new(callwake_bin())
         .env("CALLWAKE_STATS_PATH", &stats_path)
+        .env("CALLWAKE_NO_UPDATE_CHECK", "1")
         .args(["ui", "--port", "0", "--no-open"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

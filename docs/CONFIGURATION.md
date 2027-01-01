@@ -9,7 +9,7 @@ Callwake works without a configuration file. Run `callwake doctor` to see which 
 | Variable | Meaning |
 | --- | --- |
 | `CALLWAKE_INSTALL_DIR` | Directory for the binary, `~/.local/bin` on Linux and macOS and `%LOCALAPPDATA%\callwake` on Windows by default |
-| `CALLWAKE_VERSION` | A certain release, such as `v1.2.0`, instead of the latest |
+| `CALLWAKE_VERSION` | A certain release, such as `v1.2.1`, instead of the latest |
 | `CALLWAKE_NO_SETUP=1` | Do not start `callwake setup` |
 
 ## Setup

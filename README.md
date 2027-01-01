@@ -34,7 +34,7 @@ callwake setup
 
 To build Callwake yourself, run `cargo install --path . --locked` in a checkout, and again after updating it.
 
-## New in 1.2.0
+## New in 1.2
 
 - **C# and Kotlin**, next to the eight languages from before.
 - **`callwake map`** describes a project in about a page: where it starts, and which files the others need most.
@@ -42,8 +42,9 @@ To build Callwake yourself, run `cargo install --path . --locked` in a checkout,
 - **`callwake unused`** also finds files and libraries that nothing uses.
 - **Claude Code** gets an outline before it reads a huge file, and is only kept from finishing by errors that it has caused.
 - **Fewer wrong answers.** Comparing eight languages with their compilers has shown about ten mistakes, which are corrected.
+- **Since 1.2.1**, changes that macOS reports late or out of order are no longer misunderstood, and `callwake undo` no longer depends on the clock of the computer.
 
-The list of MCP tools has not become longer. If you use the hooks of Claude Code, run `callwake install --client claude --with-hook` once after the update. [The changelog](CHANGELOG.md) has everything.
+The list of MCP tools has not become longer. If you use the hooks of Claude Code, run `callwake install --client claude --with-hook` once after updating from 1.1 or earlier. [The changelog](CHANGELOG.md) has everything.
 
 ## Measure performance
 
@@ -165,7 +166,7 @@ An answer that calls broken code clean would be worse than none. To look for the
 | Small projects in eight languages | 140 kinds, each at least twice | 0 | 0 |
 | Copies of five real projects in Python, Java, Rust and C++ | 147, of which the compilers reject 125 | 0 | 0 |
 
-This does not prove that there are no mistakes. The second test has found one, which is corrected. [How it works, and what it does not cover](docs/TESTING.md).
+This does not prove that there are no mistakes. The second test has found one, and a third one, about how macOS reports changed files, has found three. All are corrected. [How it works, and what it does not cover](docs/TESTING.md).
 
 There is no telemetry. Calls are recorded locally in JSON, and the dashboard binds only to `127.0.0.1`. `doctor` and `ui` look for a new release at most once a day; set `CALLWAKE_NO_UPDATE_CHECK=1` to turn that off.
 

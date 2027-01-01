@@ -601,6 +601,8 @@ impl Cli {
             .env("USERNAME", &user)
             .env("USER", &user)
             .env("CALLWAKE_STATS_PATH", home.join("stats.json"))
+            // No test depends on the network, or leaves a request behind.
+            .env("CALLWAKE_NO_UPDATE_CHECK", "1")
             .env(
                 "CALLWAKE_INDEXING_TIMEOUT_SECS",
                 self.indexing_timeout_secs.to_string(),

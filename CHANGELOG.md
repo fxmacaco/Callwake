@@ -6,12 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.1] - 2027-01-01
+
+Corrects four mistakes, three of them on macOS, which reports changes of files out of order and sometimes twice. A test that failed now and then on GitHub has led to them.
+
 ### Fixed
 
 - On macOS, a directory that was created and moved away at once could leave its files behind for the language server, which was told last that they had been created or changed. What is on the disk now decides, in whatever order the system reports it.
 - If macOS reported the end of a directory before that of the directories in it, the language server was started again for no reason, and the next check took longer.
 - On macOS, a check right after Callwake started to watch a project could in rare cases miss a change of another file that was made just before.
-- `callwake undo` refused to take back a change if the clock of the computer had been set back since the one before it.
+- `callwake undo` refused to take back a change if the clock of the computer had been set back since the one before it, or if more than ten changes were made in the same millisecond.
+
+### Changed
+
+- On macOS, a request waits for two signs that the system has reported everything, which takes about 12 ms longer each time.
+- Tests no longer expect macOS to report changes in order, or reports to have arrived that are still on their way. Two of them had failed now and then. New tests go through all orders in which the changes of a directory can be reported, and no test looks for a new release on GitHub anymore.
+- `docs/TESTING.md` has a new section about changes that are reported late or out of order, with what was measured before and after the corrections. The README, `ARCHITECTURE.md`, `docs/CONFIGURATION.md`, `llms.txt` and the website describe this version.
 
 ## [1.2.0] - 2027-01-01
 
