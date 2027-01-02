@@ -20,7 +20,7 @@ use crate::tools::ToolBackend;
 const WARM_ITERATIONS: usize = 3;
 
 /// Detected project metadata used by `callwake bench`.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct DetectedRepo {
     pub root: PathBuf,
     pub language: Language,
@@ -302,7 +302,15 @@ pub fn detect_repo(cwd: &Path) -> Option<DetectedRepo> {
         ("pyproject.toml", Language::Python),
         ("pyrightconfig.json", Language::Python),
         ("go.mod", Language::Go),
+        ("pubspec.yaml", Language::Dart),
+        ("composer.json", Language::Php),
+        ("mix.exs", Language::Elixir),
+        ("Package.swift", Language::Swift),
+        ("build.zig", Language::Zig),
+        ("build.sbt", Language::Scala),
+        (".luarc.json", Language::Lua),
         ("package.json", Language::TypeScript),
+        ("Gemfile", Language::Ruby),
     ];
 
     for ancestor in cwd.ancestors() {
@@ -328,8 +336,9 @@ fn find_file_for_language(root: &Path, lang: Language) -> Option<PathBuf> {
         Language::JavaScript => &["src/index.js", "index.js"],
         Language::Python => &["src/main.py", "main.py", "app.py"],
         Language::Go => &["main.go", "cmd/main.go"],
-        Language::Java | Language::Kotlin | Language::CSharp => &[],
         Language::C | Language::Cpp => &["src/main.cpp", "src/main.c", "main.cpp", "main.c"],
+        Language::Zig => &["src/root.zig", "src/main.zig"],
+        _ => &[],
     };
 
     for rel in candidates {
@@ -395,10 +404,9 @@ fn default_cold_checker_label(lang: Language) -> &'static str {
         Language::TypeScript | Language::JavaScript => "tsc --noEmit",
         Language::Python => "pyright",
         Language::Go => "go vet ./...",
+        Language::Dart => "dart analyze",
         // Building a project takes a command of its own.
-        Language::Java | Language::Kotlin | Language::CSharp | Language::C | Language::Cpp => {
-            "the build"
-        }
+        _ => "the build",
     }
 }
 
@@ -412,7 +420,8 @@ fn detect_cold_checker(
         Language::TypeScript | Language::JavaScript => &[("tsc", &["--noEmit"])],
         Language::Python => &[("basedpyright", &[]), ("pyright", &[])],
         Language::Go => &[("go", &["vet", "./..."])],
-        Language::Java | Language::Kotlin | Language::CSharp | Language::C | Language::Cpp => &[],
+        Language::Dart => &[("dart", &["analyze"])],
+        _ => &[],
     };
     let search = SearchPath::from_env(None);
     candidates.iter().find_map(|(name, args)| {

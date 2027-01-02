@@ -4,11 +4,13 @@
 //! only counts once its project was loaded again, which the server does if the project file was
 //! changed, but not on its own.
 
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::daemon::registry::{find_executable_in_dir, ResolvedServer};
-use crate::daemon::root::find_manifest;
+use crate::daemon::root::{find_manifest, is_path_within_root};
 use crate::daemon::sync::FileChangeType;
 use crate::lsp::uri::display_path;
 
@@ -103,6 +105,88 @@ pub fn reload_time(message: &str) -> Option<Duration> {
     Some(Duration::from_secs(u64::from(hours * 60 + minutes) * 60) + rest)
 }
 
+/// Projects to look at for one that could not be loaded.
+const MAX_PROJECTS: usize = 200;
+
+/// Reads from a message in the log of the server which project it is about, and what is said after
+/// its name, such as `[LanguageServerProjectSystem] Error while loading /a/a.csproj: Not found.`
+fn project_in(message: &str) -> Option<(&str, &str)> {
+    const END: &str = ".csproj";
+    let (_, text) = message.split_once("[LanguageServerProjectSystem]")?;
+    let start = match text.find(":\\") {
+        Some(colon) => colon.checked_sub(1)?,
+        None => text.find('/')?,
+    };
+    let path = text.get(start..)?;
+    let end = path.find(END)? + END.len();
+    Some((path.get(..end)?, path.get(end..)?))
+}
+
+/// Projects that the server could not load, with the reason. It then takes each file in them on its
+/// own, and does not know the types in it.
+#[derive(Debug, Clone, Default)]
+pub struct FailedProjects(HashMap<PathBuf, String>);
+
+impl FailedProjects {
+    pub fn note(&mut self, is_error: bool, message: &str) {
+        let Some((project, rest)) = project_in(message) else {
+            return;
+        };
+        let project = PathBuf::from(project);
+        if is_error {
+            let reason = rest.trim_start_matches(':').lines().next();
+            self.0
+                .insert(project, reason.unwrap_or_default().trim().to_string());
+        } else {
+            self.0.remove(&project);
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Returns why the project that the file at `path` belongs to was not loaded, or one that it
+    /// refers to.
+    pub fn problem_for(&self, path: &Path) -> Option<String> {
+        let mut dirs = path.ancestors().skip(1);
+        let mut projects = vec![dirs.find_map(|dir| find_manifest(dir, "*.csproj"))?];
+        let mut next = 0;
+        while let Some(project) = projects.get(next).filter(|_| next < MAX_PROJECTS).cloned() {
+            let is_same = |other: &Path| {
+                is_path_within_root(other, &project) && is_path_within_root(&project, other)
+            };
+            if let Some((_, reason)) = self.0.iter().find(|(failed, _)| is_same(failed)) {
+                let name = project.file_name().unwrap_or_default().to_string_lossy();
+                return Some(format!("{name}: {reason}"));
+            }
+            let text = fs::read_to_string(&project).unwrap_or_default();
+            for path in references_in(&text, &project) {
+                if !projects.contains(&path) {
+                    projects.push(path);
+                }
+            }
+            next += 1;
+        }
+        None
+    }
+}
+
+/// Returns the projects that the one at `path` refers to according to its `text`.
+fn references_in(text: &str, path: &Path) -> Vec<PathBuf> {
+    let dir = path.parent().unwrap_or(path);
+    let references = text.split("<ProjectReference").skip(1);
+    let included = references.filter_map(|rest| {
+        let (attributes, _) = rest.split_once('>')?;
+        let (_, value) = attributes.split_once("Include=")?;
+        let quote = value.chars().next()?;
+        let (name, _) = value.get(1..)?.split_once(quote)?;
+        // Written like on Windows everywhere.
+        fs::canonicalize(dir.join(name.replace('\\', "/"))).ok()
+    });
+    included.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,6 +223,7 @@ mod tests {
             path_env: Some(dir.join(bin).into_os_string()),
             environment: Vec::new(),
             trust: None,
+            custom: None,
         };
         assert_eq!(root_in_path(&server("script")), Some(dir.join("script")));
         let brew = Some(dir.join("brew/libexec"));
@@ -149,6 +234,40 @@ mod tests {
         let mut with_root = server("script");
         with_root.environment = vec![(ROOT_ENV.into(), "/opt/dotnet".into())];
         assert_eq!(missing_root(&with_root), None);
+    }
+
+    #[test]
+    fn projects_that_could_not_be_loaded_are_known() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("my shop");
+        for name in ["App/App.csproj", "Shop/Shop.csproj"] {
+            let path = root.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "").unwrap();
+        }
+        let project = root.join("Shop").join("Shop.csproj");
+        let message = |words: &str, rest: &str| {
+            let project = project.display();
+            format!("[initialized] [LanguageServerProjectSystem] {words} {project}{rest}")
+        };
+        let mut failed = FailedProjects::default();
+        failed.note(false, &message("Loading", "..."));
+        assert!(failed.is_empty());
+        failed.note(
+            true,
+            &message("Error while loading", ": Data is invalid.\nMore"),
+        );
+        let problem = failed.problem_for(&root.join("Shop/Features/Order.cs"));
+        assert_eq!(problem.as_deref(), Some("Shop.csproj: Data is invalid."));
+        let program = root.join("App/Program.cs");
+        assert_eq!(failed.problem_for(&program), None);
+        let reference = "<Project><ItemGroup><ProjectReference Include=\"..\\Shop\\Shop.csproj\" /></ItemGroup></Project>";
+        fs::write(root.join("App/App.csproj"), reference).unwrap();
+        let problem = failed.problem_for(&program);
+        assert_eq!(problem.as_deref(), Some("Shop.csproj: Data is invalid."));
+        failed.note(true, "[Other] Error while loading /a/App.csproj: No.");
+        failed.note(false, &message("Successfully completed load of", ""));
+        assert!(failed.is_empty());
     }
 
     #[test]

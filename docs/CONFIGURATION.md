@@ -29,9 +29,14 @@ callwake setup ~/code             # show it, ask, and do it
 | `clangd` 23.1.0 | Download of the official build from GitHub, for Windows, macOS and Linux on x86-64 |
 | `jdtls` 1.64.0 | Download from the Eclipse Foundation. It needs Java 25 or later to run, but your projects may use an older one. |
 | `roslyn-language-server` | `dotnet tool install`. It needs .NET 10. |
-| `kotlin-lsp` | Not by Callwake. Its [project page](https://github.com/Kotlin/kotlin-lsp) has the downloads. |
+| `phpantom_lsp` 1.1.0, `lua-language-server` 3.19.4, `luau-lsp` 1.71.0 with the types of Roblox, `expert` 0.2.7 for Elixir | Download of the official build from GitHub, for Windows, macOS and Linux |
+| PowerShell Editor Services 4.7.0, `shellcheck` 0.12.0 | Download from GitHub. The first needs Windows PowerShell or PowerShell 7. |
+| `vtsls` with `@vue/typescript-plugin`, `svelte-language-server`, `bash-language-server` | `npm install -g` |
+| `ruby-lsp`, `sorbet` | `gem install` |
+| `metals` | `cs install metals`, with [Coursier](https://get-coursier.io) |
+| `kotlin-lsp`, `dart`, `sourcekit-lsp`, `zls` | Not by Callwake. `dart` and `sourcekit-lsp` come with their languages, `zls` has to fit your version of Zig, and the [project page](https://github.com/Kotlin/kotlin-lsp) of `kotlin-lsp` has its downloads. |
 
-Downloads are checked against SHA-256 digests that are part of Callwake, and end up in `~/.callwake/tools`. `CALLWAKE_TOOLS_DIR` names another directory. To remove them, stop the daemon with `callwake stop` and delete the directory. A server on your `PATH` always comes first. On Linux, `unzip` is needed for `clangd`.
+Downloads are checked against SHA-256 digests that are part of Callwake, and end up in `~/.callwake/tools`. `CALLWAKE_TOOLS_DIR` names another directory. To remove them, stop the daemon with `callwake stop` and delete the directory. A server on your `PATH` always comes first. On Linux, `unzip` is needed for some of them.
 
 It also sets up the clients it finds, like `callwake install --with-rules` and, for Claude Code, `--with-hook`.
 
@@ -39,7 +44,7 @@ It also sets up the clients it finds, like `callwake install --with-rules` and, 
 | --- | --- |
 | `--dry-run` | Only show the list |
 | `--yes` | Do not ask, except for whether to trust the directory |
-| `--trust` | Add the directory to [`trusted_workspaces`](#trusted-workspaces), which projects in Java, Kotlin and C# need |
+| `--trust` | Add the directory to [`trusted_workspaces`](#trusted-workspaces), which [some languages](#trusted-workspaces) need |
 | `--no-clients` | Leave the configuration of clients alone |
 
 ## MCP clients
@@ -91,7 +96,12 @@ callwake install --client claude --uninstall --with-rules
 | `claude` | `~/.claude.json` | `~/.claude/CLAUDE.md` |
 | `codex` | `~/.codex/config.toml` | `~/.codex/AGENTS.md` |
 | `antigravity` | `~/.gemini/config/mcp_config.json` | `~/.gemini/GEMINI.md` |
+| `gemini` (Gemini CLI) | `~/.gemini/settings.json` | `~/.gemini/GEMINI.md`, which both share |
+| `cursor` | `~/.cursor/mcp.json` | None: Cursor only takes rules for all projects in its settings window |
+| `vscode` (VS Code and the Copilot CLI) | `~/.copilot/mcp-config.json` | `~/.copilot/copilot-instructions.md` |
 | `all` | All of the above | All of the above |
+
+Without `--client`, `install` sets up those that it finds on your computer. VS Code may ask once whether you trust the server. A file with comments that are not valid JSON is left alone, and a message says so.
 
 An entry that already starts `callwake mcp` stays as it is, for example one with the absolute path of the binary. `--with-hook` also sets up the [hooks of Claude Code](#claude-code). On Windows, `install` adds a shortcut for the dashboard to the Start menu, unless you add `--no-shortcut`.
 
@@ -210,6 +220,20 @@ This adds the server entry and the following to `~/.claude/settings.json`. `--dr
 | Kotlin | `kotlin-lsp` (or `intellij-server`) | `settings.gradle`, `build.gradle` (also with `.kts`), `pom.xml` |
 | C# | `roslyn-language-server`, `csharp-ls` | `*.sln`, `*.slnx`, or else `*.csproj` |
 | C, C++ | `clangd` | `compile_commands.json`, `compile_flags.txt`, `.clangd`, or else `CMakeLists.txt`, `Makefile`, `meson.build` |
+| Dart, Flutter | `dart` | `pubspec.yaml` |
+| PHP | `phpantom_lsp` | `composer.json` |
+| Vue | `vtsls` or `typescript-language-server`, with `@vue/typescript-plugin` | Like TypeScript |
+| Svelte | `svelteserver` of `svelte-language-server` | Like TypeScript |
+| Lua | `lua-language-server` | `.luarc.json`, `.luarc.jsonc`, or else `*.rockspec` |
+| Luau, Roblox | `luau-lsp` | `*.project.json`, or else `.luaurc`, `wally.toml` |
+| Elixir | `expert` | `mix.exs` |
+| Swift | `sourcekit-lsp` | `Package.swift`, `buildServer.json` |
+| Zig | `zls`, and `zig` for `check` | `build.zig`, or else `build.zig.zon` |
+| Scala | `metals` | `build.sbt`, `build.mill`, `project.scala` and other builds |
+| Ruby | `sorbet` in projects that have `sorbet/config`, otherwise `ruby-lsp` | `Gemfile`, or else `*.gemspec`, `Rakefile` |
+| PowerShell | PowerShell Editor Services, with its PSScriptAnalyzer for `check` | The repository |
+| Bash | `bash-language-server`, and `shellcheck` for `check` | The repository |
+| [Any other](#other-languages) | The one that you name | The files that you name |
 
 `tsc` is a language server since TypeScript 7, and older versions of it are passed over. The version in the `node_modules` of the project decides about the order: `tsc` comes first if it is 7 or later, and last if it is older. `vtsls` brings a TypeScript of its own. `typescript-language-server` needs an installed one before version 7: `npm install -g typescript-language-server typescript@6`.
 
@@ -218,6 +242,18 @@ This adds the server entry and the following to `~/.claude/settings.json`. `--dr
 **Kotlin and C#.** Loading a project runs its build, Gradle or Maven for Kotlin and MSBuild for C#, so Callwake only starts these servers in a [trusted workspace](#trusted-workspaces). `kotlin-lsp` is an alpha version of JetBrains. Its download has the program `intellij-server` in the directory `bin`, and Callwake finds it under both names if its directory is on your `PATH`. Without a Gradle or Maven build, or if that fails, checks are `partial`, because the server then finds no errors at all, and `impact` or `rename` say so instead of answering. Its index takes 0.3 to 0.5 GB of disk space even for a small project. It is kept next to the logs, and deleted 30 days after the last use. The first check of a project may take a minute. A C# server loads the solution of a project. If there are several, `dotnet.defaultSolution` in `.vscode/settings.json` names the one that counts.
 
 **C and C++.** `clangd` takes the options of the compiler from `compile_commands.json`, which CMake writes with `-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, or from `compile_flags.txt`. Without them, it guesses. If nothing says which language a `.h` file is in, it is C++, unless there is only C in the project. A result is `partial` if a header is not found. In a trusted workspace, it asks the compilers on your `PATH` for their headers. `clangd` keeps an index in `.cache/clangd` next to `compile_commands.json`. Without that file, `impact` and `rename` look for the name in all C and C++ files of the project first.
+
+**Vue and Svelte.** Vue has no server of its own here: a plugin teaches the TypeScript server about its components, so that both know each other. `callwake setup` installs it, or `npm install -g @vue/typescript-plugin`. The plugin runs as part of that server, so components are only checked in a [trusted workspace](#trusted-workspaces). `tsc` of TypeScript 7 cannot load it. Svelte has a server, and TypeScript files next to its components are checked with the same kind of plugin in trusted workspaces.
+
+**Dart and PHP.** Flutter needs nothing else than its own `dart`. Plugins of the analyzer only run in trusted workspaces. In PHP, `check` finds wrong types of arguments, unknown names and mistakes in the syntax. To move a class, `composer.json` has to say in its PSR-4 rules where the namespace is.
+
+**Lua and Luau.** For Roblox, `callwake setup` also gets the types of its API, and `*.project.json` of Rojo tells where a module is. Lua has few types of its own, so much is only found with annotations such as `---@param net integer`.
+
+**Elixir, Scala and Swift.** Their servers compile the project, so they only start in a [trusted workspace](#trusted-workspaces), and the first check of a project takes a minute or more. `expert` builds a part of itself for your version of Elixir at its first start, which needs the internet. `metals` writes to `.metals`, `.bloop` and `project/metals.sbt`, which belong in `.gitignore`, and needs about 3 GB of memory. As long as another file has errors, a file without any may be `partial`, because the compiler may not have got to it. `callwake rename` does not work for Elixir, because its server cannot do it.
+
+**Zig.** The errors come from the compiler, because `zls` leaves types to it. It only looks at code that something uses, so Callwake also lets it compile the tests and public declarations of the files in question, without running them. Private or generic functions that nothing uses stay unchecked, and a clean result says so. The build itself (`build.zig`) only runs in a [trusted workspace](#trusted-workspaces). Without it, `check` is `partial`.
+
+**Ruby, PowerShell and Bash.** These have no compiler that knows the types. `check` finds mistakes in the syntax, and what RuboCop, PSScriptAnalyzer or ShellCheck finds, and says so after a clean result. In a Ruby project with [Sorbet](https://sorbet.org), types are checked as well. `callwake rename` does not work for PowerShell, because its server only renames within one file.
 
 Callwake looks for a server in this order:
 
@@ -237,8 +273,9 @@ Files outside of the workspace count as well if it uses them: in the same checko
 Location: `%APPDATA%\callwake\config.toml` on Windows, `$XDG_CONFIG_HOME/callwake/config.toml` or `~/.config/callwake/config.toml` elsewhere. `callwake doctor` prints it. If none of these variables holds an absolute path, there is no global configuration.
 
 ```toml
-# Preferred server per language: typescript, python, rust, go, java, kotlin, csharp or cpp.
-# "typescript" also covers JavaScript, and "cpp" covers C.
+# Preferred server per language: typescript, python, rust, go, java, kotlin, csharp, cpp, dart,
+# php, svelte, lua, luau, elixir, swift, zig, scala, ruby, powershell or bash.
+# "typescript" also covers JavaScript and Vue, and "cpp" covers C.
 [presets]
 python = "pyright"
 
@@ -253,6 +290,38 @@ allowlisted_binaries = ["/opt/custom/lsp-server"]
 
 Run `callwake stop` after changing the file, so that language servers start again with the new settings. `callwake doctor` names entries without an effect, such as a misspelled key.
 
+### Other languages
+
+Callwake works with any language that has a language server. Describe it in the global configuration:
+
+```toml
+[languages.gleam]
+extensions = ["gleam"]
+command = ["gleam", "lsp"]
+manifests = ["gleam.toml"]
+line_comment = "//"
+install_hint = "https://gleam.run/getting-started/installing"
+reports_before_answers = true
+```
+
+All commands then work for these files as far as the server can do it, and every change is checked and taken back in the same way. `callwake doctor` shows whether the server was found.
+
+| Key | Meaning |
+| --- | --- |
+| `extensions` | The last parts of file names. Needed, and not those of a built-in language. |
+| `command` | The program, by its name or an absolute path, and its arguments. Needed. |
+| `manifests` | Files in the root directory of a project, such as `gleam.toml`. Without any, the repository is the project. |
+| `line_comment`, `block_comment` | What comments look like, such as `"#"` or `["/*", "*/"]`. Several starts of a line comment are a list. |
+| `language_id` | The name of the language for the server, if it is not that of the table |
+| `initialization_options`, `settings` | Tables that are passed on to the server |
+| `install_hint` | What to tell you if the program is missing |
+| `runs_project_code` | `false` if the server never runs code of a project, such as a build script. Otherwise it only starts in a [trusted workspace](#trusted-workspaces). |
+| `reports_before_answers` | `true` if the server has reported all errors by the time it answers the next question, as those do that compile first |
+
+The last one decides what silence means. Many servers can be asked for the errors of a file, and nothing has to be set for them. Others only send them at some point, and some say nothing at all about a file without errors. Callwake cannot know whether such a server is done, so `check` stays `partial`. With `reports_before_answers`, silence counts as clean, but not while other files have errors, because a compiler may have stopped there. If the server does not repeat an old error after an edit, it is started again, because it may have forgotten to take it back.
+
+Only your own configuration can add a language. A `callwake.toml` in a repository cannot, because it would name a program to run.
+
 ### Trusted workspaces
 
 Programs that come with a project, such as `node_modules/.bin/vtsls` or `.venv/bin/basedpyright`, can do anything your account can. Callwake only runs them, and lets language servers use the TypeScript version and Python environment of the project, if the project is in `trusted_workspaces`. An entry is an absolute path and covers everything below it. If it is only a package of a repository, tools of the rest of the repository stay unused. On Windows, write it in single quotes: `'C:\Users\me\work'`.
@@ -264,7 +333,7 @@ Without that, Callwake uses the servers on your `PATH`. The result of `check` is
 
 If the only server is one of the project, the error names it.
 
-Two more things only happen in a trusted workspace: projects in Java, Kotlin and C# are loaded, and `callwake tests --run` runs tests. `callwake setup <directory> --trust` adds a directory to the list.
+Two more things only happen in a trusted workspace. `callwake tests --run` runs tests. And projects are only loaded there if their server runs the build of a project, which can be any program: in Java, Kotlin, C#, Elixir, Scala, Swift, Zig and Ruby, for the components of Vue, and in [other languages](#other-languages) unless you say that theirs does not. `callwake setup <directory> --trust` adds a directory to the list.
 
 ### Environment variables
 
@@ -368,7 +437,7 @@ Not renamed: price -> total would have led to 3 new errors, so all files are as 
 [status: undone]
 ```
 
-A Java class takes its file along. Places in comments and strings are listed, but not changed. `--line` picks one of several symbols with the same name. The command exits with 1 if nothing was renamed, and with 3 if it was but not everything could be checked.
+A Java class takes its file along. Elixir and PowerShell have no server that can rename, and say so. Places in comments and strings are listed, but not changed. `--line` picks one of several symbols with the same name. The command exits with 1 if nothing was renamed, and with 3 if it was but not everything could be checked.
 
 ## Move a file
 
@@ -384,6 +453,8 @@ Moved src/price.ts -> src/tax/price.ts, and changed 1 place in 1 file.
 ```
 
 The target is a new path or a directory, and missing directories are created. Imports in other files and in the moved one are updated, and `#include` lines in C and C++. New errors undo everything, as with `rename`. An existing file is never replaced. Files that are not source code but name the old path, such as `CMakeLists.txt` or a README, are listed and not changed. To rename a Java class with its file, use `rename`.
+
+Where no server knows how, Callwake works out the new paths itself and lets the check decide: `require` and `import` in Ruby, Lua, Luau, Zig, PowerShell and Bash, and the paths in components of Vue and Svelte. In PHP, a class also gets the namespace of its new place. In Rust, moving a file to another directory also needs other `mod` lines, which `rust-analyzer` does not write, so such a move is usually taken back.
 
 ## Delete a function
 
@@ -511,7 +582,7 @@ callwake tests src/price.ts         # only name them
 callwake tests src/price.ts --run   # run them
 ```
 
-Lists the test files that depend on the given files, and the command that runs only those: Vitest, Jest, Mocha, Bun or Node.js for TypeScript and JavaScript, `pytest`, `go test` for the affected packages, `cargo test` for the affected crates, Gradle or Maven for Java and Kotlin, with the wrapper of the project if it has one, and `dotnet test` for C#. For C and C++, Callwake builds the affected test programs of a CMake project and runs them with `ctest`. That needs a build directory that CMake has already configured.
+Lists the test files that depend on the given files, and the command that runs only those: Vitest, Jest, Mocha, Bun or Node.js for TypeScript and JavaScript, `pytest`, `go test` for the affected packages, `cargo test` for the affected crates, Gradle or Maven for Java and Kotlin, with the wrapper of the project if it has one, and `dotnet test` for C#. The others run with what is usual for them: `dart test` or `flutter test`, PHPUnit or Pest, `busted` or LuaUnit, `mix test`, `swift test`, `zig build test`, sbt, Scala CLI, Gradle or Maven for Scala, Minitest or RSpec, and Pester with PowerShell 7. A test in Bash is a script, and runs by itself. For C and C++, Callwake builds the affected test programs of a CMake project and runs them with `ctest`. That needs a build directory that CMake has already configured. Without one, the test files are only named, as for languages that you have added.
 
 With `--run`, Callwake runs them for up to 110 seconds and shows only the failures. Tests are programs of the project, so this needs a [trusted workspace](#trusted-workspaces). The exit code is 1 if a test failed and 3 if some could not be run.
 
@@ -567,7 +638,7 @@ A language server that was just started knows only part of the project, so the f
 If the limit passes, the result of `check` is `partial`. `impact`, `callers`, `find`, `unused`, `context` and `outline` return what the server knows so far, followed by:
 
 ```text
-[warning: language server still indexing — results may be incomplete; retry in a moment]
+[warning: the language server does not know the whole project yet, so results may be incomplete; retry in a moment, and look at the build files if that does not help]
 ```
 
 With `--json`, the result contains `"indexing": true` and the warning goes to standard error.

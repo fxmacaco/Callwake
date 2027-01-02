@@ -10,15 +10,19 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use tokio::time::timeout;
 
 use crate::daemon::registry::{find_executable_in_dir, ResolvedServer};
+use crate::daemon::root::is_file_on_disk;
 use crate::error::{CallwakeError, Result};
 use crate::lsp::client::LspClient;
 use crate::lsp::data::prepare_data_dir;
 use crate::lsp::diagnostics::DiagnosticItem;
+use crate::lsp::readiness::QueryScope;
 use crate::lsp::untrusted::check_trust;
 use crate::lsp::uri::{display_path, path_to_uri};
 use crate::lsp::verdict::Verdict;
@@ -42,6 +46,13 @@ const LAUNCHER: &str = "org.eclipse.equinox.launcher_";
 /// Notification that tells when the project is loaded, and how that went.
 pub const STATUS_METHOD: &str = "language/status";
 
+/// Notification that makes the server look at a build again, and tell how that went. It loads a
+/// changed one without that, but does not say when it has become broken or is corrected.
+const UPDATE_METHOD: &str = "java/projectConfigurationUpdate";
+
+/// What is said about a build that is not applied as it is written.
+pub const BUILD_FAILED: &str = "the Gradle or Maven build could not be loaded without errors";
+
 /// Request that returns once all changes are taken into account.
 const BUILD_REQUEST: &str = "java/buildWorkspace";
 
@@ -53,6 +64,33 @@ const REPORT_COMMAND: &str = "java.project.refreshDiagnostics";
 
 /// Reported in place of the numbers of the compiler.
 const SYNTAX_CODE: &str = "syntax";
+
+/// Returns true for files that say how a project is built with Gradle or Maven.
+pub fn is_build_file(path: &Path) -> bool {
+    const ENDS: [&str; 3] = [".gradle", ".gradle.kts", ".versions.toml"];
+    const NAMES: [&str; 3] = ["pom.xml", "gradle.properties", "gradle-wrapper.properties"];
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    NAMES.contains(&&*name) || ENDS.iter().any(|end| name.ends_with(end))
+}
+
+/// Returns true for a message in the log about a build with Gradle that is broken, such as
+/// `Synchronize project shop failed due to an error connecting to the Gradle build.`
+pub fn has_failed_to_load(message: &str) -> bool {
+    message.contains("Synchronize ") && message.contains(" failed due to ")
+}
+
+/// Returns the file that the build of the project in `root` begins with.
+fn main_build_file(root: &Path) -> Option<PathBuf> {
+    const NAMES: [&str; 5] = [
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "pom.xml",
+    ];
+    let mut files = NAMES.iter().map(|name| root.join(name));
+    files.find(|file| is_file_on_disk(file))
+}
 
 pub fn initialization_options() -> Value {
     json!({
@@ -283,19 +321,51 @@ pub fn marked_change(uri: &str) -> Option<u64> {
 impl LspClient {
     /// Waits until the server has taken all changes of files into account. Returns false if that
     /// takes longer than `limit`.
+    ///
+    /// Opening a file is no change, so that a directory is only built once for all of its files.
     pub(crate) async fn build_java(&self, limit: Duration) -> Result<bool> {
         let deadline = Instant::now() + limit;
+        // Most of those that wait for a build then need none of their own.
+        let Ok(_turn) = timeout(limit, self.build_turn().lock()).await else {
+            return Ok(false);
+        };
+        let (edits, built) = self.edits_sent_and_built();
+        if edits == built {
+            return Ok(true);
+        }
+        // It starts with the build it knows, and does not say so if that has become broken since.
+        if !self.has_asked_for_build().swap(true, Ordering::SeqCst) {
+            let has_failed = self.progress().config_problem().is_some();
+            if let Some(file) = main_build_file(self.diagnostics_root()).filter(|_| !has_failed) {
+                self.update_java_build(&path_to_uri(&file)?).await?;
+            }
+        }
+        if !self.wait_until_loaded(QueryScope::File, deadline).await? {
+            return Ok(false);
+        }
         if !self.await_marked_changes(deadline).await? {
             return Ok(false);
         }
         let left = deadline.saturating_duration_since(Instant::now());
         match self.request_within(BUILD_REQUEST, json!(false), left).await {
-            Ok(status) => Ok(status
-                .as_u64()
-                .is_some_and(|status| BUILD_FINISHED.contains(&status))),
+            Ok(status) => {
+                let status = status.as_u64();
+                let is_built = status.is_some_and(|status| BUILD_FINISHED.contains(&status));
+                if is_built {
+                    self.note_built(edits);
+                }
+                Ok(is_built)
+            }
             Err(CallwakeError::Timeout(_) | CallwakeError::LspRpc { .. }) => Ok(false),
             Err(err) => Err(err),
         }
+    }
+
+    /// Counts the project as loading until the server has told how loading the build went, of which
+    /// the file at `uri` was changed.
+    pub(crate) async fn update_java_build(&self, uri: &str) -> Result<()> {
+        self.expect_project_reload();
+        self.notify(UPDATE_METHOD, json!({ "uri": uri })).await
     }
 
     /// Asks for the diagnostics of `uri`. Whatever the server reports on its own may be about an
@@ -380,6 +450,28 @@ mod tests {
     use crate::daemon::trust::WorkspaceTrust;
 
     #[test]
+    fn files_of_the_build_are_known() {
+        for (name, expected) in [
+            ("build.gradle", true),
+            ("app/settings.gradle.kts", true),
+            ("gradle/libs.versions.toml", true),
+            ("gradle/wrapper/gradle-wrapper.properties", true),
+            ("pom.xml", true),
+            ("Cargo.toml", false),
+            ("src/Gradle.java", false),
+        ] {
+            assert_eq!(is_build_file(Path::new(name)), expected, "{name}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(main_build_file(tmp.path()), None);
+        for name in ["pom.xml", "settings.gradle.kts"] {
+            let file = tmp.path().join(name);
+            fs::write(&file, "").unwrap();
+            assert_eq!(main_build_file(tmp.path()), Some(file));
+        }
+    }
+
+    #[test]
     fn only_syntax_errors_of_files_outside_the_project_are_kept() {
         let report = |lines: &[(&str, &str)]| -> Vec<DiagnosticItem> {
             let items = lines.iter().map(|(code, message)| {
@@ -438,6 +530,7 @@ mod tests {
             path_env: Some(std::env::join_paths(bins).unwrap()),
             environment: Vec::new(),
             trust: None,
+            custom: None,
         }
     }
 

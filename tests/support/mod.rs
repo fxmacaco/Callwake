@@ -305,7 +305,8 @@ impl Workspace {
         self.state("compiler-runs").lines().count()
     }
 
-    fn empty(behavior: &str) -> Self {
+    /// Project without anything that tells its language.
+    pub fn empty(behavior: &str) -> Self {
         let dir = TempDir::new().expect("create workspace");
         let root = dir.path().join("workspace");
         Self::at(Arc::new(dir), &root, behavior)
@@ -1255,6 +1256,11 @@ pub mod fake_server {
             let known = self.state.join("known-rates");
             let request = arguments[0].as_str().unwrap_or_default();
             let file = arguments[1]["file"].as_str().unwrap_or_default();
+            if request == "configure" {
+                let is_prompt = &arguments[1]["watchOptions"]["synchronousWatchDirectory"];
+                assert_eq!(is_prompt, true, "{arguments}");
+                return Value::Null;
+            }
             if !known.exists() || (request == "reload" && file.ends_with("/rates.ts")) {
                 fs::copy(root.join("rates.ts"), &known).expect("read rates.ts");
             }
@@ -1362,7 +1368,8 @@ pub mod fake_server {
                     let entry = entry.ok()?;
                     let name = entry.file_name().into_string().ok()?;
                     let text = fs::read_to_string(entry.path()).ok()?;
-                    let is_source = name.ends_with(".rs") || name.ends_with(".ts");
+                    let extensions = [".rs", ".ts", ".fluff"];
+                    let is_source = extensions.iter().any(|end| name.ends_with(end));
                     (is_source && text.contains(word)).then_some(name)
                 })
                 .collect();
@@ -1419,7 +1426,8 @@ pub mod fake_server {
                     let (before, after) = lines[line].split_at(at);
                     let is_whole =
                         !before.ends_with(is_word) && !after[word.len()..].starts_with(is_word);
-                    if is_whole && !before.contains("//") {
+                    let is_comment = before.contains("//") || before.contains(";;");
+                    if is_whole && !is_comment {
                         let uri = format!("{folder}/{name}");
                         let location = json!({ "uri": uri, "range": place(line, at, word.len()) });
                         found.push((before.ends_with("function "), location));
@@ -1502,6 +1510,34 @@ pub mod fake_server {
             let (folder, name) = uri.rsplit_once('/').expect("document URI");
             match self.behavior.as_str() {
                 "indexing" | "refreshes" | "refreshes-in-flight" | "analyzes-text" => {}
+                // Takes its time, and answers nothing until it is done.
+                "mentions-only-errors" => {
+                    std::thread::sleep(PUSH_DELAY);
+                    let config = fs::read_to_string(self.root().join("fluff.conf"));
+                    if config.is_ok_and(|config| config.contains("broken")) {
+                        // Says so to the user, and looks at nothing.
+                        let message = "fluff.conf is broken\nand nothing is looked at";
+                        notify(
+                            "window/showMessage",
+                            json!({ "type": 1, "message": message }),
+                        );
+                        return;
+                    }
+                    for (file, message) in self.errors() {
+                        if file == name {
+                            publish(uri, version, &message);
+                        }
+                    }
+                }
+                // Says everything once, whether the document stays open or not.
+                "mentions-only-news" => {
+                    let said = fs::read_to_string(self.state.join("said")).unwrap_or_default();
+                    let text = fs::read_to_string(self.root().join(name)).unwrap_or_default();
+                    if text.contains("broken") && !said.contains(name) {
+                        self.append("said", name);
+                        publish(uri, version, &format!("{name} is broken"));
+                    }
+                }
                 // Like a server that has not got to the file yet.
                 "loads" | "native" => {}
                 "rejects-at-shutdown" => {}

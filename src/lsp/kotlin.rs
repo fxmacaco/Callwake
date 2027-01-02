@@ -28,6 +28,15 @@ const RECENT_CHANGE: Duration = Duration::from_secs(2);
 /// Time between two looks at a project that is still loading.
 const RECHECK_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How long a server that could not import the build is kept if that may work the next time.
+const RECONNECT_DELAY: Duration = Duration::from_secs(60);
+
+/// Returns true if the import of the build failed because Gradle could not be reached, which is not
+/// the fault of the project: its process was stopped, or it was not downloaded yet.
+pub(super) fn has_lost_connection(message: &str) -> bool {
+    message.starts_with("Unable to import") && message.contains(".GradleConnectionException")
+}
+
 /// Only one server at a time can use such a directory, and the one that it takes by itself may
 /// belong to an editor with the same project.
 pub fn initialization_options(root: &Path) -> Result<Value> {
@@ -92,6 +101,16 @@ fn position_at(text: &str, offset: u64) -> Option<Value> {
 }
 
 impl LspClient {
+    /// Ends a server that could not import the build because it did not reach Gradle, so that a new
+    /// one tries again. It would not do so on its own. If that goes on, it is not done all the time.
+    pub(super) fn check_connection(&self) -> Result<()> {
+        let is_lost = self.progress().has_lost_connection();
+        if is_lost && self.initialized_at().elapsed() > RECONNECT_DELAY {
+            return Err(self.give_up("the connection to Gradle was lost during the import"));
+        }
+        Ok(())
+    }
+
     /// Waits until the server knows the project and all changes. Returns false if that takes until
     /// `deadline`.
     ///
@@ -130,6 +149,22 @@ impl LspClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_connections_are_no_fault_of_the_project() {
+        let message = |cause: &str| {
+            format!(
+                "Unable to import a Gradle project: java.util.concurrent.ExecutionException: \
+                 org.gradle.tooling.{cause}: Could not run phased build action using connection to \
+                 Gradle distribution 'https://services.gradle.org/distributions/gradle-9.8.2-bin.zip'"
+            )
+        };
+        assert!(has_lost_connection(&message("GradleConnectionException")));
+        let broken = "Unable to import a Gradle project: java.util.concurrent.ExecutionException: \
+                      org.gradle.tooling.BuildActionFailureException: The supplied phased action \
+                      failed with an exception.";
+        assert!(!has_lost_connection(broken));
+    }
 
     #[test]
     fn offered_changes_are_translated() {
